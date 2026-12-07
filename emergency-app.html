@@ -1,0 +1,2283 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>نظام إدارة قسم الطوارئ — المزامنة الفورية</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet"
+  />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Firebase Compat SDK v11 (يعمل مباشرة كملف HTML محلي أو على أي استضافة) -->
+  <script src="https://www.gstatic.com/firebasejs/11.0.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/11.0.2/firebase-database-compat.js"></script>
+  <style>
+    :root {
+      --font-sans: 'Cairo', system-ui, -apple-system, sans-serif;
+      --font-mono: 'IBM Plex Mono', monospace;
+    }
+    html, body {
+      font-family: var(--font-sans);
+      direction: rtl;
+      background-color: #f8fafc;
+      color: #0f172a;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .font-mono-tabular {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    @media print {
+      body * { visibility: hidden !important; }
+      #printable-leave-receipt, #printable-leave-receipt * { visibility: visible !important; }
+      #printable-leave-receipt {
+        position: fixed !important;
+        inset: 0 !important;
+        width: 100% !important;
+        max-width: 148mm !important;
+        margin: 0 auto !important;
+        padding: 16mm !important;
+        background: #ffffff !important;
+        box-shadow: none !important;
+        border: 1px solid #cbd5e1 !important;
+      }
+      .no-print { display: none !important; }
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 antialiased selection:bg-teal-100 selection:text-teal-900">
+  <div id="app"></div>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="fixed top-4 left-4 right-4 sm:left-6 sm:right-auto sm:w-96 z-50 pointer-events-none space-y-2"></div>
+
+  <script>
+    // =========================================================================
+    // 1. إعدادات ربط Firebase Realtime Database الافتراضية
+    // =========================================================================
+    const DEFAULT_FIREBASE_CONFIG = {
+      apiKey: "AIzaSyCI6xXOA1e7q6NK6Lay9gRgA76gZ-_eXIk",
+      authDomain: "emergency-566a5.firebaseapp.com",
+      databaseURL: "https://emergency-566a5-default-rtdb.firebaseio.com",
+      projectId: "emergency-566a5",
+      storageBucket: "emergency-566a5.firebasestorage.app",
+      messagingSenderId: "851340389453",
+      appId: "1:851340389453:web:2d5b54fc99b04c7b2e0004"
+    };
+
+    const DEPARTMENTS = [
+      { id: "med-men", name: "طوارئ الباطنية - رجال", hasBeds: true },
+      { id: "med-women", name: "طوارئ الباطنية - نساء", hasBeds: true },
+      { id: "accidents", name: "صالة الحوادث", hasBeds: false },
+      { id: "triage", name: "قسم الترياج", hasBeds: false },
+      { id: "ambulance", name: "قسم الإسعاف", hasBeds: false },
+      { id: "trauma", name: "رصد الإصابات", hasBeds: false }
+    ];
+
+    const ADMINS = [
+      { id: "admin-alaa", name: "علاء محسن غركان", phone: "07723872167" },
+      { id: "admin-hussein", name: "حسين صاحب جبر", phone: "07806994976" }
+    ];
+
+    const SCHEDULE_ANCHOR_DATE = "2026-12-06";
+    const ARABIC_DAYS = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+    const ARABIC_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"];
+
+    const STORAGE_KEYS = {
+      role: "er_single_role",
+      staffProfile: "er_single_staff_profile",
+      adminId: "er_single_admin_id",
+      fbConfig: "er_single_firebase_config",
+      readAtPrefix: "er_rtdb_ann_read_at_",
+      ownFeedbackPrefix: "er_rtdb_own_feedback_"
+    };
+
+    // =========================================================================
+    // 2. دوال مساعدة وأمان النصوص والصوت
+    // =========================================================================
+    function escapeHtml(str) {
+      return String(str == null ? "" : str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function sanitizeKey(raw) {
+      const cleaned = String(raw || "")
+        .replace(/[.#$\[\]/\s]+/g, "-")
+        .replace(/[^a-zA-Z0-9_-]/g, "-")
+        .slice(0, 80);
+      return cleaned || ("id-" + Date.now());
+    }
+
+    function uid(prefix) {
+      return prefix + "-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 7);
+    }
+
+    function getDepartmentLabel(id) {
+      const found = DEPARTMENTS.find(d => d.id === id);
+      return found ? found.name : id;
+    }
+
+    function formatArabicDate(isoDate) {
+      const dt = new Date(isoDate + "T00:00:00Z");
+      if (isNaN(dt.getTime())) return { dayName: "", dateLabel: isoDate };
+      return {
+        dayName: ARABIC_DAYS[dt.getUTCDay()],
+        dateLabel: dt.getUTCDate() + " " + ARABIC_MONTHS[dt.getUTCMonth()] + " " + dt.getUTCFullYear()
+      };
+    }
+
+    function formatDateTime(val) {
+      const d = new Date(val || Date.now());
+      if (isNaN(d.getTime())) return "";
+      try {
+        return d.toLocaleString("ar-IQ", { dateStyle: "medium", timeStyle: "short" });
+      } catch {
+        return d.toISOString().slice(0, 16).replace("T", " ");
+      }
+    }
+
+    function getDefaultActiveDate() {
+      const now = new Date();
+      const y = now.getFullYear();
+      const m = String(now.getMonth() + 1).padStart(2, "0");
+      const d = String(now.getDate()).padStart(2, "0");
+      const today = y + "-" + m + "-" + d;
+      return today >= SCHEDULE_ANCHOR_DATE ? today : SCHEDULE_ANCHOR_DATE;
+    }
+
+    function isShiftDay(isoDate) {
+      const anchor = new Date(SCHEDULE_ANCHOR_DATE + "T00:00:00Z").getTime();
+      const target = new Date(isoDate + "T00:00:00Z").getTime();
+      if (isNaN(target)) return false;
+      const diffDays = Math.round((target - anchor) / 86400000);
+      return ((diffDays % 4) + 4) % 4 === 0;
+    }
+
+    function getLeaveTypeLabel(t) {
+      if (t === "substitute") return "بديل";
+      if (t === "sick") return "مرضية";
+      return "اعتيادية";
+    }
+
+    function getLeaveStatusLabel(s) {
+      if (s === "approved") return "موافق عليها";
+      if (s === "rejected") return "مرفوضة";
+      return "قيد المراجعة";
+    }
+
+    function getFeedbackTypeMeta(t) {
+      if (t === "advice") return { label: "نصيحة", cls: "bg-teal-50 text-teal-800 border-teal-200" };
+      if (t === "complaint") return { label: "شكوى على شيء معين", cls: "bg-rose-50 text-rose-800 border-rose-200" };
+      return { label: "ملاحظة", cls: "bg-sky-50 text-sky-800 border-sky-200" };
+    }
+
+    function createEmptyBeds(deptId) {
+      const now = new Date().toISOString();
+      return Array.from({ length: 20 }, (_, i) => ({
+        bedNumber: i + 1,
+        departmentId: deptId,
+        status: "empty",
+        assignedStaffId: null,
+        assignedStaffName: null,
+        updatedAt: now
+      }));
+    }
+
+    let sharedAudioCtx = null;
+    function unlockAudio() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
+        if (sharedAudioCtx.state === "suspended") sharedAudioCtx.resume().catch(() => {});
+      } catch {}
+    }
+    document.addEventListener("pointerdown", unlockAudio, { once: true });
+
+    function playAlertSound() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
+        if (sharedAudioCtx.state === "suspended") sharedAudioCtx.resume().catch(() => {});
+        const now = sharedAudioCtx.currentTime;
+        const tone = (freq, offset, dur) => {
+          const osc = sharedAudioCtx.createOscillator();
+          const gain = sharedAudioCtx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, now + offset);
+          gain.gain.setValueAtTime(0.001, now + offset);
+          gain.gain.exponentialRampToValueAtTime(0.12, now + offset + 0.025);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + offset + dur);
+          osc.connect(gain);
+          gain.connect(sharedAudioCtx.destination);
+          osc.start(now + offset);
+          osc.stop(now + offset + dur + 0.02);
+        };
+        tone(587.33, 0, 0.18);
+        tone(880.0, 0.14, 0.28);
+      } catch {}
+    }
+
+    function showToast(msg, variant = "teal") {
+      const root = document.getElementById("toast-root");
+      if (!root) return;
+      const el = document.createElement("div");
+      const cls = variant === "error"
+        ? "bg-rose-50 border-rose-200 text-rose-900"
+        : "bg-teal-50 border-teal-200 text-teal-950";
+      el.className = "pointer-events-auto p-3.5 rounded-xl border shadow-lg text-sm font-semibold transition-all " + cls;
+      el.textContent = msg;
+      root.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = "0";
+        setTimeout(() => el.remove(), 250);
+      }, 4500);
+    }
+
+    // =========================================================================
+    // 3. إدارة الحالة والتخزين المحلي
+    // =========================================================================
+    function loadStoredFirebaseConfig() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.fbConfig);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.databaseURL && parsed.projectId) return parsed;
+        }
+      } catch {}
+      return { ...DEFAULT_FIREBASE_CONFIG };
+    }
+
+    function loadStaffProfile() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.staffProfile);
+        if (raw) {
+          const p = JSON.parse(raw);
+          if (p && p.id) return p;
+        }
+      } catch {}
+      const generated = {
+        id: "staff-" + Math.random().toString(36).slice(2, 10),
+        name: "موظف الطوارئ",
+        departmentId: "med-men",
+        phone: ""
+      };
+      try { localStorage.setItem(STORAGE_KEYS.staffProfile, JSON.stringify(generated)); } catch {}
+      return generated;
+    }
+
+    function getLocalReadAt(userId) {
+      try {
+        return Number(localStorage.getItem(STORAGE_KEYS.readAtPrefix + sanitizeKey(userId)) || 0) || 0;
+      } catch { return 0; }
+    }
+
+    function setLocalReadAt(userId, ms) {
+      try {
+        localStorage.setItem(STORAGE_KEYS.readAtPrefix + sanitizeKey(userId), String(ms));
+      } catch {}
+    }
+
+    function rememberOwnFeedbackId(userId, noteId) {
+      try {
+        const key = STORAGE_KEYS.ownFeedbackPrefix + sanitizeKey(userId);
+        const existing = JSON.parse(localStorage.getItem(key) || "[]");
+        const next = Array.from(new Set([noteId, ...(Array.isArray(existing) ? existing : [])])).slice(0, 100);
+        localStorage.setItem(key, JSON.stringify(next));
+      } catch {}
+    }
+
+    function getOwnFeedbackIds(userId) {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.ownFeedbackPrefix + sanitizeKey(userId));
+        const parsed = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
+      } catch { return new Set(); }
+    }
+
+    const state = {
+      role: localStorage.getItem(STORAGE_KEYS.role) === "admin" ? "admin" : "staff",
+      adminId: localStorage.getItem(STORAGE_KEYS.adminId) || ADMINS[0].id,
+      staffProfile: loadStaffProfile(),
+      firebaseConfig: loadStoredFirebaseConfig(),
+      rtdbConnected: false,
+      rtdbError: "",
+      activeTab: "announcements",
+      // Data synced live from Firebase RTDB
+      announcements: [],
+      readAtMs: 0,
+      feedback: [],
+      staff: [],
+      beds: {
+        "med-men": createEmptyBeds("med-men"),
+        "med-women": createEmptyBeds("med-women")
+      },
+      bedMeta: {
+        "med-men": { departmentId: "med-men", shiftDate: getDefaultActiveDate(), staffCount: 0, teamId: "A", updatedAt: "" },
+        "med-women": { departmentId: "med-women", shiftDate: getDefaultActiveDate(), staffCount: 0, teamId: "A", updatedAt: "" }
+      },
+      rotations: {},
+      leaves: [],
+      appreciations: [],
+      // UI local states
+      activeBedDept: "med-men",
+      bedStatusFilter: "all",
+      bedShiftDate: getDefaultActiveDate(),
+      nurseBedCounts: {},
+      quickStaffCount: 5,
+      activeRotDept: "accidents",
+      rotShiftDate: getDefaultActiveDate(),
+      rotPeriodHours: 4,
+      rotStaffPerPeriod: 2,
+      rotStart: "08:00",
+      rotDuration: 24,
+      rotSplitIntoTwo: false,
+      rotSplitRoles: {},
+      scheduleStartDate: SCHEDULE_ANCHOR_DATE,
+      scheduleDays: 28,
+      leaveMonth: SCHEDULE_ANCHOR_DATE.slice(0, 7),
+      leaveType: "regular",
+      leaveShiftDate: "",
+      leaveStatusFilter: "all",
+      feedbackType: "note",
+      feedbackAnon: false,
+      feedbackAdminFilter: "all",
+      // Modals
+      liveAlertModal: null,
+      showSettingsModal: false,
+      transferBedModal: null,
+      receiptModalLeave: null,
+      fbTestResult: null
+    };
+
+    state.readAtMs = getLocalReadAt(getCurrentUser().id);
+
+    function getCurrentUser() {
+      if (state.role === "admin") {
+        const adm = ADMINS.find(a => a.id === state.adminId) || ADMINS[0];
+        return { id: adm.id, name: adm.name, phone: adm.phone, role: "admin" };
+      }
+      return {
+        id: state.staffProfile.id,
+        name: state.staffProfile.name || "موظف الطوارئ",
+        phone: state.staffProfile.phone || "",
+        role: "staff",
+        departmentId: state.staffProfile.departmentId || "med-men"
+      };
+    }
+
+    // =========================================================================
+    // 4. الاتصال الفوري مع Firebase Realtime Database والمستمعات الحية
+    // =========================================================================
+    let rtdb = null;
+    let activeListeners = [];
+    let knownAnnIds = null;
+    let knownFeedbackIds = null;
+
+    function detachListeners() {
+      activeListeners.forEach(({ refObj, fn }) => {
+        try { refObj.off("value", fn); } catch {}
+      });
+      activeListeners = [];
+    }
+
+    function addRtdbListener(path, handler) {
+      const refObj = rtdb.ref(path);
+      const fn = refObj.on("value", handler, (err) => {
+        console.error("RTDB error (" + path + "):", err);
+        const msg = err && err.message ? err.message : String(err);
+        if (msg.toLowerCase().includes("permission")) {
+          state.rtdbError = "قواعد الأمان (Rules) في Firebase تمنع القراءة أو الكتابة حالياً. افتح تبويب Rules في Realtime Database وفعّل الصلاحية.";
+          render();
+        }
+      });
+      activeListeners.push({ refObj, fn });
+    }
+
+    function initFirebaseAndSubscribe() {
+      detachListeners();
+      knownAnnIds = null;
+      knownFeedbackIds = null;
+      state.rtdbError = "";
+
+      try {
+        const appName = "er-standalone-app";
+        const existing = firebase.apps.find(a => a.name === appName);
+        const app = existing || firebase.initializeApp(state.firebaseConfig, appName);
+        rtdb = app.database(state.firebaseConfig.databaseURL);
+      } catch (err) {
+        state.rtdbError = "تعذر تهيئة Firebase: " + (err.message || err);
+        render();
+        return;
+      }
+
+      const user = getCurrentUser();
+      const userKey = sanitizeKey(user.id);
+      state.readAtMs = getLocalReadAt(user.id);
+
+      // حالة الاتصال الحية
+      addRtdbListener(".info/connected", (snap) => {
+        state.rtdbConnected = Boolean(snap.val());
+        renderHeaderStatusOnly();
+      });
+
+      // مؤشر القراءة الخاص بالمستخدم
+      addRtdbListener("er_workspace/read_cursors/" + userKey + "/announcementsReadAt", (snap) => {
+        if (snap.exists()) {
+          const val = Number(snap.val()) || 0;
+          if (val > state.readAtMs) {
+            state.readAtMs = val;
+            setLocalReadAt(user.id, val);
+            render();
+          }
+        }
+      });
+
+      // التبليغات الفورية
+      addRtdbListener("er_workspace/announcements", (snap) => {
+        const val = snap.val() || {};
+        const currentUser = getCurrentUser();
+        const uKey = sanitizeKey(currentUser.id);
+        const rawList = Object.entries(val).map(([key, d]) => {
+          const createdAtMs = Number(d.createdAtMs) || Date.parse(d.createdAt) || Date.now();
+          return {
+            id: String(d.id || key),
+            title: String(d.title || "تبليغ إداري"),
+            message: String(d.message || ""),
+            target: String(d.target || "all"),
+            recipientName: d.recipientName ? String(d.recipientName) : "الجميع",
+            authorName: String(d.authorName || "مسؤول القسم"),
+            createdAt: d.createdAt || new Date(createdAtMs).toISOString(),
+            createdAtMs
+          };
+        });
+
+        const visible = currentUser.role === "admin"
+          ? rawList
+          : rawList.filter(item =>
+              item.target === "all" ||
+              item.target === currentUser.departmentId ||
+              item.target === ("staff:" + currentUser.id) ||
+              item.target === ("staff:" + uKey)
+            );
+
+        visible.sort((a, b) => b.createdAtMs - a.createdAtMs);
+
+        if (knownAnnIds === null) {
+          knownAnnIds = new Set(visible.map(a => a.id));
+        } else {
+          const brandNew = visible.find(a => !knownAnnIds.has(a.id));
+          visible.forEach(a => knownAnnIds.add(a.id));
+          if (brandNew && currentUser.role !== "admin") {
+            playAlertSound();
+            showToast("تبليغ جديد: " + brandNew.title);
+            state.liveAlertModal = { kind: "announcement", data: brandNew };
+          }
+        }
+
+        state.announcements = visible;
+        render();
+      });
+
+      // الملاحظات والشكاوى
+      addRtdbListener("er_workspace/feedback_notes", (snap) => {
+        const val = snap.val() || {};
+        const currentUser = getCurrentUser();
+        const ownIds = getOwnFeedbackIds(currentUser.id);
+        const list = Object.entries(val).map(([key, d]) => {
+          const id = String(d.id || key);
+          const isAnonymous = Boolean(d.isAnonymous);
+          const createdAtMs = Number(d.createdAtMs) || Date.parse(d.createdAt) || Date.now();
+          return {
+            id,
+            type: (d.type === "advice" || d.type === "complaint") ? d.type : "note",
+            message: String(d.message || ""),
+            isAnonymous,
+            senderId: isAnonymous ? undefined : (d.senderId ? String(d.senderId) : undefined),
+            senderName: isAnonymous ? "مجهول" : String(d.senderName || "موظف"),
+            senderDepartmentName: isAnonymous ? "غير محدد (مجهول)" : String(d.senderDepartmentName || "قسم الطوارئ"),
+            status: d.status === "reviewed" ? "reviewed" : "new",
+            reviewedByName: d.reviewedByName ? String(d.reviewedByName) : undefined,
+            reviewedAt: d.reviewedAt ? String(d.reviewedAt) : undefined,
+            createdAt: d.createdAt || new Date(createdAtMs).toISOString(),
+            createdAtMs
+          };
+        })
+        .filter(item => currentUser.role === "admin" || item.senderId === currentUser.id || ownIds.has(item.id))
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+
+        if (knownFeedbackIds === null) {
+          knownFeedbackIds = new Set(list.map(f => f.id));
+        } else {
+          const brandNew = list.find(f => !knownFeedbackIds.has(f.id) && f.status === "new");
+          list.forEach(f => knownFeedbackIds.add(f.id));
+          if (brandNew && currentUser.role === "admin") {
+            playAlertSound();
+            showToast("رسالة جديدة في الملاحظات والشكاوى");
+            state.liveAlertModal = { kind: "feedback", data: brandNew };
+          }
+        }
+
+        state.feedback = list;
+        render();
+      });
+
+      // كادر الموظفين
+      addRtdbListener("er_workspace/staff", (snap) => {
+        const val = snap.val() || {};
+        state.staff = Object.entries(val).map(([key, d]) => ({
+          id: String(d.id || key),
+          name: String(d.name || ""),
+          phone: String(d.phone || ""),
+          departmentId: d.departmentId || "med-men",
+          teamId: d.teamId || "A",
+          createdAt: String(d.createdAt || "")
+        })).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        render();
+      });
+
+      // توزيع الأسرة
+      addRtdbListener("er_workspace/department_beds", (snap) => {
+        const val = snap.val() || {};
+        ["med-men", "med-women"].forEach(deptId => {
+          const d = val[deptId];
+          if (!d) return;
+          if (Array.isArray(d.beds) && d.beds.length === 20) {
+            state.beds[deptId] = d.beds.map((b, i) => ({
+              bedNumber: Number(b.bedNumber || i + 1),
+              departmentId: deptId,
+              status: b.status || "empty",
+              assignedStaffId: b.assignedStaffId || null,
+              assignedStaffName: b.assignedStaffName || null,
+              updatedAt: b.updatedAt || d.updatedAt || ""
+            }));
+          }
+          state.bedMeta[deptId] = {
+            departmentId: deptId,
+            shiftDate: d.shiftDate || getDefaultActiveDate(),
+            staffCount: Number(d.staffCount || 0),
+            teamId: d.teamId || "A",
+            updatedAt: d.updatedAt || ""
+          };
+        });
+        syncNurseCountsFromBeds();
+        render();
+      });
+
+      // تقسيم الوقت
+      addRtdbListener("er_workspace/department_rotations", (snap) => {
+        const val = snap.val() || {};
+        const next = {};
+        Object.entries(val).forEach(([key, d]) => {
+          const deptId = d.departmentId || key;
+          next[deptId] = {
+            departmentId: deptId,
+            shiftDate: String(d.shiftDate || ""),
+            periodHours: Number(d.periodHours || 4),
+            staffPerPeriod: Number(d.staffPerPeriod || 2),
+            shiftStart: String(d.shiftStart || "08:00"),
+            shiftDurationHours: Number(d.shiftDurationHours) === 12 ? 12 : 24,
+            splitIntoTwo: Boolean(d.splitIntoTwo),
+            splitAssignments: Array.isArray(d.splitAssignments) ? d.splitAssignments : [],
+            slots: Array.isArray(d.slots) ? d.slots : [],
+            updatedAt: String(d.updatedAt || "")
+          };
+        });
+        state.rotations = next;
+        render();
+      });
+
+      // الإجازات
+      addRtdbListener("er_workspace/leaves", (snap) => {
+        const val = snap.val() || {};
+        state.leaves = Object.entries(val).map(([key, d]) => ({
+          id: String(d.id || key),
+          staffId: String(d.staffId || ""),
+          staffName: String(d.staffName || ""),
+          departmentId: d.departmentId || "med-men",
+          teamId: d.teamId || "A",
+          type: d.type || "regular",
+          shiftDate: String(d.shiftDate || ""),
+          monthKey: String(d.monthKey || ""),
+          substituteName: d.substituteName || "",
+          notes: d.notes || "",
+          status: d.status || "pending",
+          receiptNumber: String(d.receiptNumber || ""),
+          reviewedByName: d.reviewedByName || "",
+          reviewedAt: d.reviewedAt || "",
+          createdAt: String(d.createdAt || "")
+        })).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        render();
+      });
+
+      // كتب الشكر
+      addRtdbListener("er_workspace/appreciations", (snap) => {
+        const val = snap.val() || {};
+        state.appreciations = Object.entries(val).map(([key, d]) => ({
+          id: String(d.id || key),
+          senderId: String(d.senderId || ""),
+          senderName: String(d.senderName || ""),
+          senderDepartmentName: String(d.senderDepartmentName || ""),
+          recipientId: String(d.recipientId || ""),
+          recipientName: String(d.recipientName || ""),
+          recipientRoleLabel: String(d.recipientRoleLabel || ""),
+          message: String(d.message || ""),
+          createdAt: String(d.createdAt || "")
+        })).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        render();
+      });
+    }
+
+    function syncNurseCountsFromBeds() {
+      const counts = {};
+      (state.beds[state.activeBedDept] || []).forEach(b => {
+        if (b.assignedStaffId) counts[b.assignedStaffId] = (counts[b.assignedStaffId] || 0) + 1;
+      });
+      state.nurseBedCounts = counts;
+    }
+
+    // =========================================================================
+    // 5. دوال الكتابة المباشرة إلى Firebase Realtime Database
+    // =========================================================================
+    async function publishAnnouncement(title, target, recipientName, message) {
+      const id = uid("ann");
+      const user = getCurrentUser();
+      await rtdb.ref("er_workspace/announcements/" + id).set({
+        id,
+        title: title.trim() || "تبليغ إداري",
+        message: message.trim(),
+        target,
+        recipientName,
+        authorName: user.name,
+        createdAt: new Date().toISOString(),
+        createdAtMs: firebase.database.ServerValue.TIMESTAMP
+      });
+    }
+
+    async function markAllAnnouncementsRead() {
+      const user = getCurrentUser();
+      const nowMs = Date.now();
+      state.readAtMs = nowMs;
+      setLocalReadAt(user.id, nowMs);
+      render();
+      try {
+        await rtdb.ref("er_workspace/read_cursors/" + sanitizeKey(user.id)).set({
+          announcementsReadAt: nowMs,
+          updatedAt: firebase.database.ServerValue.TIMESTAMP
+        });
+      } catch {}
+    }
+
+    async function submitFeedback(type, isAnonymous, senderName, message) {
+      const user = getCurrentUser();
+      const id = uid("fb");
+      rememberOwnFeedbackId(user.id, id);
+      const deptName = user.role === "admin" ? "إدارة القسم" : getDepartmentLabel(user.departmentId);
+      const payload = {
+        id,
+        type,
+        message: message.trim().slice(0, 1000),
+        isAnonymous: Boolean(isAnonymous),
+        senderName: isAnonymous ? "مجهول" : (senderName.trim() || user.name),
+        senderDepartmentName: isAnonymous ? "غير محدد (مجهول)" : deptName,
+        status: "new",
+        createdAt: new Date().toISOString(),
+        createdAtMs: firebase.database.ServerValue.TIMESTAMP
+      };
+      if (!isAnonymous) payload.senderId = user.id;
+      await rtdb.ref("er_workspace/feedback_notes/" + id).set(payload);
+    }
+
+    async function markFeedbackReviewed(noteId) {
+      const user = getCurrentUser();
+      await rtdb.ref("er_workspace/feedback_notes/" + sanitizeKey(noteId)).update({
+        status: "reviewed",
+        reviewedByName: user.name,
+        reviewedAt: new Date().toISOString()
+      });
+    }
+
+    async function saveStaffProfileToRtdb(profile) {
+      const key = sanitizeKey(profile.id);
+      await rtdb.ref("er_workspace/staff/" + key).set({
+        id: key,
+        name: profile.name.trim(),
+        phone: profile.phone || "",
+        departmentId: profile.departmentId,
+        teamId: "A",
+        createdAt: new Date().toISOString()
+      });
+    }
+
+    async function deleteStaffMember(memberId) {
+      await rtdb.ref("er_workspace/staff/" + sanitizeKey(memberId)).remove();
+    }
+
+    async function saveDepartmentBeds(deptId, beds, meta) {
+      await rtdb.ref("er_workspace/department_beds/" + deptId).set({
+        departmentId: deptId,
+        shiftDate: meta.shiftDate,
+        staffCount: meta.staffCount,
+        teamId: "A",
+        beds,
+        updatedAt: new Date().toISOString()
+      });
+    }
+
+    async function saveTimeRotation(deptId, config) {
+      await rtdb.ref("er_workspace/department_rotations/" + deptId).set(config);
+    }
+
+    async function createLeaveRequest(type, shiftDate, substituteName, notes) {
+      const user = getCurrentUser();
+      const id = uid("leave");
+      const monthKey = shiftDate.slice(0, 7);
+      const receiptNumber = "ER-" + monthKey.replace("-", "") + "-" + String(state.leaves.length + 1).padStart(3, "0");
+      const payload = {
+        id,
+        staffId: user.id,
+        staffName: user.name,
+        departmentId: user.departmentId || "med-men",
+        teamId: "A",
+        type,
+        shiftDate,
+        monthKey,
+        status: "pending",
+        receiptNumber,
+        createdAt: new Date().toISOString()
+      };
+      if (type === "substitute" && substituteName.trim()) payload.substituteName = substituteName.trim();
+      if (notes.trim()) payload.notes = notes.trim();
+      await rtdb.ref("er_workspace/leaves/" + id).set(payload);
+    }
+
+    async function reviewLeaveRequest(leaveId, decision) {
+      const user = getCurrentUser();
+      await rtdb.ref("er_workspace/leaves/" + sanitizeKey(leaveId)).update({
+        status: decision,
+        reviewedByName: user.name,
+        reviewedAt: new Date().toISOString()
+      });
+    }
+
+    async function createAppreciationLetter(recipientId, message) {
+      const user = getCurrentUser();
+      const adm = ADMINS.find(a => a.id === recipientId);
+      const stf = state.staff.find(s => s.id === recipientId);
+      const recipientName = adm ? adm.name : (stf ? stf.name : "الزميل");
+      const recipientRoleLabel = adm ? "مسؤول القسم" : (stf ? getDepartmentLabel(stf.departmentId) : "قسم الطوارئ");
+      const senderDepartmentName = user.role === "admin" ? "إدارة القسم" : getDepartmentLabel(user.departmentId);
+      const id = uid("thanks");
+      await rtdb.ref("er_workspace/appreciations/" + id).set({
+        id,
+        senderId: user.id,
+        senderName: user.name,
+        senderDepartmentName,
+        recipientId,
+        recipientName,
+        recipientRoleLabel,
+        message: message.trim().slice(0, 600),
+        createdAt: new Date().toISOString()
+      });
+    }
+
+    async function testFirebaseConnection() {
+      try {
+        await Promise.race([
+          rtdb.ref("er_workspace/announcements").limitToLast(1).once("value"),
+          new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 7000))
+        ]);
+        state.fbTestResult = { ok: true, message: "تم الاتصال بقاعدة بيانات Firebase Realtime Database بنجاح وتعمل المزامنة الفورية." };
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        state.fbTestResult = {
+          ok: false,
+          message: msg.toLowerCase().includes("permission")
+            ? "تم الوصول إلى الخادم ولكن قواعد الأمان (Rules) تمنع القراءة حالياً."
+            : "تعذر الاتصال بقاعدة البيانات: " + msg
+        };
+      }
+      render();
+    }
+
+    // =========================================================================
+    // 6. حساب العدادات والبيانات المشتقة
+    // =========================================================================
+    function getUnreadAnnouncementsCount() {
+      return state.announcements.filter(a => a.createdAtMs > state.readAtMs).length;
+    }
+
+    function getNewFeedbackCount() {
+      if (state.role !== "admin") return 0;
+      return state.feedback.filter(f => f.status === "new").length;
+    }
+
+    function getPendingLeavesCount() {
+      if (state.role !== "admin") return 0;
+      return state.leaves.filter(l => l.status === "pending").length;
+    }
+
+    function addMinutesToTime(baseHHMM, offsetMins) {
+      const [h, m] = baseHHMM.split(":").map(Number);
+      const total = (((h || 0) * 60 + (m || 0) + offsetMins) % 1440 + 1440) % 1440;
+      return String(Math.floor(total / 60)).padStart(2, "0") + ":" + String(total % 60).padStart(2, "0");
+    }
+
+    function generateRotationSlots() {
+      const deptId = state.activeRotDept;
+      const periodMins = Math.max(1, Math.min(24, Number(state.rotPeriodHours) || 4)) * 60;
+      const totalMins = (state.rotDuration === 12 ? 12 : 24) * 60;
+      const staffPerPeriod = Math.max(1, Math.min(20, Number(state.rotStaffPerPeriod) || 2));
+      const deptStaff = state.staff.filter(s => s.departmentId === deptId);
+      const pool = deptStaff.length > 0
+        ? deptStaff.map(s => ({ id: s.id, name: s.name }))
+        : Array.from({ length: staffPerPeriod }, (_, i) => ({ id: "slot-" + (i + 1), name: "مناوب " + (i + 1) }));
+
+      const slots = [];
+      if (!state.rotSplitIntoTwo) {
+        let cursor = 0, idx = 0;
+        while (cursor < totalMins) {
+          const len = Math.min(periodMins, totalMins - cursor);
+          const take = Math.min(staffPerPeriod, pool.length);
+          const assignedStaff = [];
+          for (let i = 0; i < take; i++) assignedStaff.push(pool[(idx * take + i) % pool.length]);
+          slots.push({
+            slotIndex: idx + 1,
+            startTime: addMinutesToTime(state.rotStart, cursor),
+            endTime: addMinutesToTime(state.rotStart, cursor + len),
+            assignedStaff
+          });
+          cursor += len;
+          idx++;
+        }
+      } else {
+        const halfMins = totalMins / 2;
+        let g1 = [], g2 = [], hPlus = [];
+        deptStaff.forEach((m, idx) => {
+          const r = state.rotSplitRoles[m.id] || (idx % 2 === 0 ? "first" : "second");
+          if (r === "first") g1.push({ id: m.id, name: m.name, roleLabel: "واجب أول" });
+          else if (r === "second") g2.push({ id: m.id, name: m.name, roleLabel: "واجب ثاني" });
+          else {
+            const item = { id: m.id, name: m.name, roleLabel: "نصف + واحد" };
+            g1.push(item);
+            hPlus.push(item);
+          }
+        });
+        if (g1.length === 0 && g2.length === 0) {
+          const mid = Math.max(1, Math.ceil(pool.length / 2));
+          g1 = pool.slice(0, mid).map(p => ({ ...p, roleLabel: "واجب أول" }));
+          g2 = (pool.length > 1 ? pool.slice(mid) : pool).map(p => ({ ...p, roleLabel: "واجب ثاني" }));
+        } else {
+          if (g1.length === 0) g1 = g2;
+          if (g2.length === 0) g2 = hPlus.length > 0 ? hPlus : g1;
+        }
+        let slotIdx = 0, c1 = 0, hs1 = 0;
+        while (c1 < halfMins) {
+          const len = Math.min(periodMins, halfMins - c1);
+          const take = Math.min(staffPerPeriod, g1.length);
+          const assignedStaff = [];
+          for (let i = 0; i < take; i++) assignedStaff.push(g1[(hs1 * take + i) % g1.length]);
+          slots.push({
+            slotIndex: ++slotIdx,
+            startTime: addMinutesToTime(state.rotStart, c1),
+            endTime: addMinutesToTime(state.rotStart, c1 + len),
+            halfLabel: "القسم الأول (واجب أول)",
+            assignedStaff
+          });
+          c1 += len; hs1++;
+        }
+        let c2 = halfMins, hs2 = 0;
+        while (c2 < totalMins) {
+          const len = Math.min(periodMins, totalMins - c2);
+          const assignedStaff = [];
+          const seen = new Set();
+          if (hs2 === 0) {
+            hPlus.forEach(item => { if (!seen.has(item.id)) { assignedStaff.push(item); seen.add(item.id); } });
+          }
+          const need = Math.max(0, staffPerPeriod - assignedStaff.length);
+          for (let i = 0; i < g2.length && assignedStaff.length < staffPerPeriod; i++) {
+            const cand = g2[(hs2 * Math.max(1, need) + i) % g2.length];
+            if (!seen.has(cand.id)) { assignedStaff.push(cand); seen.add(cand.id); }
+          }
+          slots.push({
+            slotIndex: ++slotIdx,
+            startTime: addMinutesToTime(state.rotStart, c2),
+            endTime: addMinutesToTime(state.rotStart, c2 + len),
+            halfLabel: "القسم الثاني (واجب ثاني)",
+            assignedStaff
+          });
+          c2 += len; hs2++;
+        }
+      }
+      return {
+        departmentId: deptId,
+        shiftDate: state.rotShiftDate,
+        periodHours: Number(state.rotPeriodHours) || 4,
+        staffPerPeriod,
+        shiftStart: state.rotStart,
+        shiftDurationHours: state.rotDuration,
+        splitIntoTwo: state.rotSplitIntoTwo,
+        slots,
+        updatedAt: new Date().toISOString()
+      };
+    }
+
+    // =========================================================================
+    // 7. بناء واجهات العرض (RTL + متجاوب بالكامل للهواتف والحاسوب)
+    // =========================================================================
+    const NAV_ITEMS = [
+      { id: "announcements", label: "التبليغات", mobile: "التبليغات" },
+      { id: "feedback", label: "الملاحظات والشكاوى", mobile: "الملاحظات" },
+      { id: "beds", label: "توزيع الأسرة", mobile: "الأسرة" },
+      { id: "rotations", label: "تقسيم الوقت", mobile: "الوقت" },
+      { id: "schedule", label: "جدول الخفارات", mobile: "الخفارات" },
+      { id: "leaves", label: "الإجازات", mobile: "الإجازات" },
+      { id: "appreciation", label: "كتب الشكر", mobile: "الشكر" }
+    ];
+
+    function getBadgeForTab(tabId) {
+      if (tabId === "announcements") return getUnreadAnnouncementsCount();
+      if (tabId === "feedback") return getNewFeedbackCount();
+      if (tabId === "leaves") return getPendingLeavesCount();
+      return 0;
+    }
+
+    function renderHeaderStatusOnly() {
+      const dot = document.getElementById("rtdb-status-dot");
+      const text = document.getElementById("rtdb-status-text");
+      if (dot) dot.className = "w-2 h-2 rounded-full " + (state.rtdbConnected ? "bg-emerald-500" : "bg-amber-400 animate-pulse");
+      if (text) text.textContent = state.rtdbConnected ? "متصل فورياً" : "جاري الربط...";
+    }
+
+    function renderStaffIdentityBar() {
+      if (state.role === "admin") return "";
+      const p = state.staffProfile;
+      return `
+        <form id="staff-profile-form" class="mb-5 bg-white border border-slate-200 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-end gap-3">
+          <div class="flex-1">
+            <label class="block text-[11px] font-semibold text-slate-500 mb-1">اسم الموظف (يُحفظ تلقائياً بدون تسجيل دخول)</label>
+            <input name="staffName" type="text" value="${escapeHtml(p.name)}" placeholder="اكتب اسمك الثلاثي..." class="w-full min-h-[40px] px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-teal-600" />
+          </div>
+          <div class="sm:w-64">
+            <label class="block text-[11px] font-semibold text-slate-500 mb-1">القسم</label>
+            <select name="staffDept" class="w-full min-h-[40px] px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold">
+              ${DEPARTMENTS.map(d => `<option value="${d.id}" ${p.departmentId === d.id ? "selected" : ""}>${escapeHtml(d.name)}</option>`).join("")}
+            </select>
+          </div>
+          <button type="submit" class="min-h-[40px] px-4 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-xl whitespace-nowrap">
+            حفظ البيانات بالقسم
+          </button>
+        </form>
+      `;
+    }
+
+    function renderAnnouncementsView() {
+      const user = getCurrentUser();
+      const unread = getUnreadAnnouncementsCount();
+      const isAdmin = user.role === "admin";
+
+      return `
+        <div class="space-y-6">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h2 class="text-xl font-bold text-slate-900">التبليغات والتنبيهات الفورية</h2>
+              <div class="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                <span>مزامنة مباشرة عبر Firebase Realtime Database</span>
+                ${unread > 0 ? `<span>·</span><span class="font-bold text-rose-700 font-mono-tabular">${unread} غير مقروء</span>` : ""}
+              </div>
+            </div>
+            ${state.announcements.length > 0 ? `
+              <button type="button" data-action="mark-all-read" ${unread === 0 ? "disabled" : ""}
+                class="min-h-[42px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 self-start sm:self-auto transition-colors ${
+                  unread > 0 ? "bg-teal-700 hover:bg-teal-800 text-white" : "bg-slate-100 text-slate-400 cursor-default"
+                }">
+                <span>✓ تم الاطلاع (تصفير العداد)</span>
+              </button>
+            ` : ""}
+          </div>
+
+          ${isAdmin ? `
+            <form id="announcement-form" class="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+              <div class="text-sm font-bold text-slate-900 pb-3 border-b border-slate-100">
+                لوحة المسؤول — إرسال تبليغ أو تنبيه فوري
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1.5">عنوان التنبيه</label>
+                  <input name="title" type="text" placeholder="مثال: تعليمات استلام الخفارة" class="w-full min-h-[44px] px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-sm" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1.5">المستلم / الفئة المستهدفة</label>
+                  <select name="target" class="w-full min-h-[44px] px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-sm">
+                    <option value="all">الجميع (كافة الكوادر)</option>
+                    <optgroup label="حسب القسم">
+                      ${DEPARTMENTS.map(d => `<option value="${d.id}">${escapeHtml(d.name)}</option>`).join("")}
+                    </optgroup>
+                    ${state.staff.length > 0 ? `
+                      <optgroup label="موظف محدد">
+                        ${state.staff.map(m => `<option value="staff:${escapeHtml(m.id)}">${escapeHtml(m.name)} — ${escapeHtml(getDepartmentLabel(m.departmentId))}</option>`).join("")}
+                      </optgroup>
+                    ` : ""}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1.5">نص الرسالة</label>
+                <textarea name="message" rows="3" required placeholder="اكتب نص التبليغ ليصل فوراً إلى شاشة الموظفين مع صوت تنبيه..." class="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-teal-600"></textarea>
+              </div>
+              <div class="flex justify-end">
+                <button type="submit" class="min-h-[44px] px-5 py-2.5 bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold rounded-xl">
+                  إرسال التبليغ فوراً
+                </button>
+              </div>
+            </form>
+          ` : ""}
+
+          <div class="space-y-3">
+            ${state.announcements.length === 0 ? `
+              <div class="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-2">
+                <div class="text-sm font-semibold text-slate-700">لا توجد تبليغات منشورة حالياً</div>
+                <p class="text-xs text-slate-500">بمجرد إرسال المسؤول لأي تنبيه سيظهر هنا فوراً مع إشعار منبثق.</p>
+              </div>
+            ` : state.announcements.map(ann => {
+              const isUnread = ann.createdAtMs > state.readAtMs;
+              return `
+                <article class="bg-white rounded-2xl p-5 space-y-2.5 border ${isUnread ? "border-teal-400 bg-teal-50/25" : "border-slate-200"}">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                      <h3 class="text-base font-bold text-slate-900">${escapeHtml(ann.title)}</h3>
+                      ${isUnread ? `<span class="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[11px] font-bold">جديد</span>` : ""}
+                    </div>
+                    <div class="text-xs text-slate-500 flex items-center gap-2">
+                      <span>المستلم: ${escapeHtml(ann.recipientName || "الجميع")}</span>
+                      <span>·</span>
+                      <span class="font-mono-tabular">${escapeHtml(formatDateTime(ann.createdAt))}</span>
+                    </div>
+                  </div>
+                  <p class="text-sm text-slate-700 leading-relaxed whitespace-pre-line">${escapeHtml(ann.message)}</p>
+                  <div class="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                    <span>بواسطة: ${escapeHtml(ann.authorName)}</span>
+                    <span class="text-teal-700 font-medium">تنبيه فوري</span>
+                  </div>
+                </article>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderFeedbackView() {
+      const isAdmin = state.role === "admin";
+      const user = getCurrentUser();
+      const newCount = getNewFeedbackCount();
+      const filtered = state.feedback.filter(f => {
+        if (state.feedbackAdminFilter === "all") return true;
+        if (state.feedbackAdminFilter === "new") return f.status === "new";
+        return f.type === state.feedbackAdminFilter;
+      });
+
+      return `
+        <div class="space-y-6">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h2 class="text-xl font-bold text-slate-900">الملاحظات والشكاوى</h2>
+              <p class="mt-1 text-xs text-slate-500">
+                ${isAdmin
+                  ? "صندوق الملاحظات والشكاوى الواردة من الكوادر مباشرة"
+                  : "أرسل ملاحظة أو نصيحة أو شكوى إلى المسؤول باسمك أو كمجهول"}
+              </p>
+            </div>
+            ${isAdmin ? `<div class="text-xs font-semibold px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-slate-700 font-mono-tabular self-start">جديد بانتظار المراجعة: ${newCount}</div>` : ""}
+          </div>
+
+          <form id="feedback-form" class="bg-white border border-slate-200 rounded-2xl p-5 space-y-5">
+            <div class="text-sm font-bold text-slate-900 pb-3 border-b border-slate-100">
+              إرسال ملاحظة / نصيحة / شكوى إلى المسؤول
+            </div>
+
+            <div>
+              <span class="block text-xs font-semibold text-slate-600 mb-2">نوع الرسالة</span>
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                ${[
+                  { id: "note", label: "ملاحظة", desc: "ملاحظة حول سير العمل أو المناوبة" },
+                  { id: "advice", label: "نصيحة", desc: "مقترح أو فكرة لتحسين الخدمة" },
+                  { id: "complaint", label: "شكوى على شيء معين", desc: "إبلاغ الإدارة عن مشكلة أو خلل" }
+                ].map(opt => `
+                  <button type="button" data-action="set-fb-type" data-val="${opt.id}"
+                    class="p-3.5 rounded-xl border text-right transition-colors ${
+                      state.feedbackType === opt.id ? "bg-teal-50/70 border-teal-600 text-slate-900" : "bg-slate-50/60 border-slate-200 text-slate-700 hover:bg-slate-100"
+                    }">
+                    <div class="text-sm font-bold">${opt.label}</div>
+                    <div class="text-[11px] text-slate-500 mt-0.5">${opt.desc}</div>
+                  </button>
+                `).join("")}
+              </div>
+            </div>
+
+            <div class="space-y-3">
+              <span class="block text-xs font-semibold text-slate-600">هوية المرسل</span>
+              <div class="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl max-w-md">
+                <button type="button" data-action="set-fb-anon" data-val="false"
+                  class="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold ${!state.feedbackAnon ? "bg-white text-slate-900 shadow-sm" : "text-slate-600"}">
+                  إرسال باسمي
+                </button>
+                <button type="button" data-action="set-fb-anon" data-val="true"
+                  class="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold ${state.feedbackAnon ? "bg-white text-slate-900 shadow-sm" : "text-slate-600"}">
+                  إرسال كمجهول
+                </button>
+              </div>
+              ${!state.feedbackAnon ? `
+                <div class="max-w-md">
+                  <label class="block text-xs font-semibold text-slate-600 mb-1.5">الاسم المرسل به</label>
+                  <input name="senderName" type="text" value="${escapeHtml(user.name)}" class="w-full min-h-[42px] px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-sm" />
+                </div>
+              ` : `
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
+                  سيتم إخفاء اسمك وقسمك بالكامل وتظهر الرسالة للمسؤول بصيغة «مجهول».
+                </div>
+              `}
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1.5">تفاصيل الرسالة</label>
+              <textarea name="message" rows="4" required maxlength="1000" placeholder="اكتب ملاحظتك أو نصيحتك أو الشكوى بوضوح..." class="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-teal-600"></textarea>
+            </div>
+
+            <div class="flex justify-end">
+              <button type="submit" class="min-h-[44px] px-6 py-2.5 bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold rounded-xl">
+                إرسال الرسالة
+              </button>
+            </div>
+          </form>
+
+          ${isAdmin ? `
+            <div class="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+              <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-slate-100">
+                <h3 class="text-base font-bold text-slate-900">الوارد في لوحة المسؤول (${filtered.length})</h3>
+                <div class="flex flex-wrap gap-1 p-1 bg-slate-100 rounded-xl self-start">
+                  ${[
+                    { id: "all", label: "الكل" },
+                    { id: "new", label: "جديد" },
+                    { id: "note", label: "ملاحظات" },
+                    { id: "advice", label: "نصائح" },
+                    { id: "complaint", label: "شكاوى" }
+                  ].map(tab => `
+                    <button type="button" data-action="set-fb-filter" data-val="${tab.id}"
+                      class="min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg ${state.feedbackAdminFilter === tab.id ? "bg-white text-slate-900 shadow-sm" : "text-slate-600"}">
+                      ${tab.label}
+                    </button>
+                  `).join("")}
+                </div>
+              </div>
+
+              ${filtered.length === 0 ? `<div class="py-8 text-center text-sm text-slate-500">لا توجد رسائل في هذه الفئة حالياً.</div>` : `
+                <div class="space-y-3">
+                  ${filtered.map(item => {
+                    const meta = getFeedbackTypeMeta(item.type);
+                    const isNew = item.status === "new";
+                    return `
+                      <article class="rounded-2xl p-4 border space-y-3 ${isNew ? "bg-amber-50/40 border-amber-300" : "bg-slate-50/50 border-slate-200"}">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <div class="flex flex-wrap items-center gap-2">
+                            <span class="px-2.5 py-0.5 rounded-lg border text-xs font-semibold ${meta.cls}">${meta.label}</span>
+                            <span class="text-sm font-bold text-slate-900">${escapeHtml(item.isAnonymous ? "مجهول" : item.senderName)}</span>
+                            ${!item.isAnonymous ? `<span class="text-xs text-slate-500">(${escapeHtml(item.senderDepartmentName)})</span>` : ""}
+                            ${isNew ? `<span class="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[11px] font-bold">جديد</span>` : ""}
+                          </div>
+                          <span class="text-xs font-mono-tabular text-slate-500">${escapeHtml(formatDateTime(item.createdAt))}</span>
+                        </div>
+                        <p class="text-sm text-slate-800 leading-relaxed whitespace-pre-line">${escapeHtml(item.message)}</p>
+                        <div class="pt-2 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
+                          ${item.status === "reviewed"
+                            ? `<span class="text-xs text-emerald-700 font-semibold">✓ تمت المراجعة بواسطة ${escapeHtml(item.reviewedByName || "المسؤول")}</span>`
+                            : `<span class="text-xs text-amber-800 font-medium">بانتظار اطلاع المسؤول</span>
+                               <button type="button" data-action="review-feedback" data-id="${escapeHtml(item.id)}" class="min-h-[36px] px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg">
+                                 تأكيد المراجعة
+                               </button>`
+                          }
+                        </div>
+                      </article>
+                    `;
+                  }).join("")}
+                </div>
+              `}
+            </div>
+          ` : `
+            <div class="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-slate-900">رسائلك المرسلة (${state.feedback.length})</h3>
+              ${state.feedback.length === 0 ? `<p class="text-xs text-slate-500 py-4 text-center">لم ترسل أي ملاحظات أو شكاوى بعد.</p>` : `
+                <div class="space-y-2.5">
+                  ${state.feedback.map(item => {
+                    const meta = getFeedbackTypeMeta(item.type);
+                    return `
+                      <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div class="flex items-center gap-2">
+                            <span class="px-2 py-0.5 rounded-md border font-semibold ${meta.cls}">${meta.label}</span>
+                            <span class="text-slate-600">${item.isAnonymous ? "مرسلة كمجهول" : escapeHtml(item.senderName)}</span>
+                          </div>
+                          <span class="font-mono-tabular text-slate-500">${escapeHtml(formatDateTime(item.createdAt))}</span>
+                        </div>
+                        <p class="text-sm text-slate-800 whitespace-pre-line">${escapeHtml(item.message)}</p>
+                        <div class="text-xs">
+                          ${item.status === "reviewed"
+                            ? `<span class="text-emerald-700 font-semibold">✓ اطّلع عليها المسؤول (${escapeHtml(item.reviewedByName || "الإدارة")})</span>`
+                            : `<span class="text-amber-700 font-medium">بانتظار مراجعة المسؤول</span>`
+                          }
+                        </div>
+                      </div>
+                    `;
+                  }).join("")}
+                </div>
+              `}
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    function renderBedsView() {
+      const deptId = state.activeBedDept;
+      const beds = state.beds[deptId] || [];
+      const user = getCurrentUser();
+      const isAdmin = user.role === "admin";
+      const canEdit = isAdmin || user.departmentId === deptId;
+      const myBeds = beds.filter(b => b.assignedStaffId === user.id).map(b => b.bedNumber);
+
+      let empty = 0, occupied = 0, followup = 0;
+      beds.forEach(b => {
+        if (b.status === "empty") empty++;
+        else if (b.status === "occupied") occupied++;
+        else followup++;
+      });
+
+      const filtered = state.bedStatusFilter === "all" ? beds : beds.filter(b => b.status === state.bedStatusFilter);
+      const totalAllocated = Object.values(state.nurseBedCounts).reduce((a, b) => a + (Number(b) || 0), 0);
+      const sortedCandidates = [...state.staff].sort((a, b) => (a.departmentId === deptId ? 0 : 1) - (b.departmentId === deptId ? 0 : 1));
+
+      return `
+        <div class="space-y-6">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div>
+              <h2 class="text-xl font-bold text-slate-900">توزيع الأسرة (طوارئ الباطنية)</h2>
+              <p class="mt-1 text-xs text-slate-500">20 سريراً مرقماً (1 إلى 20) مع التحديث الفوري للجميع</p>
+            </div>
+            <div class="inline-flex p-1 bg-slate-100 rounded-xl self-start">
+              ${["med-men", "med-women"].map(id => `
+                <button type="button" data-action="set-bed-dept" data-val="${id}"
+                  class="min-h-[40px] px-4 py-1.5 text-xs sm:text-sm font-semibold rounded-lg ${deptId === id ? "bg-white text-slate-900 shadow-sm" : "text-slate-600"}">
+                  ${escapeHtml(getDepartmentLabel(id))}
+                </button>
+              `).join("")}
+            </div>
+          </div>
+
+          ${!isAdmin ? `
+            <div class="bg-teal-50 border border-teal-200 rounded-2xl p-4 flex items-center justify-between gap-3">
+              <div>
+                <div class="text-xs font-semibold text-teal-800">أسرتك المخصصة في هذه الخفارة</div>
+                <div class="text-base font-bold text-teal-950 mt-0.5">${myBeds.length > 0 ? "الأسرة رقم: " + myBeds.join("، ") : "لم يتم توزيع أسرة لك في هذا القسم بعد"}</div>
+              </div>
+              <div class="text-xs text-teal-800 font-mono-tabular">${myBeds.length} سرير</div>
+            </div>
+          ` : `
+            <div class="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+                <div>
+                  <h3 class="text-base font-bold text-slate-900">توزيع الأسرة للممرضين المسجلين</h3>
+                  <p class="text-xs text-slate-500">الحد الأقصى 20 سريراً · المخصص: ${totalAllocated} / 20</p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <input id="quick-staff-count" type="number" min="1" max="20" value="${state.quickStaffCount}" class="w-16 min-h-[38px] px-2 border border-slate-200 rounded-lg text-center text-xs font-mono-tabular" />
+                  <button type="button" data-action="auto-distribute-beds" class="min-h-[38px] px-3 py-1.5 bg-slate-900 text-white text-xs font-semibold rounded-lg">
+                    توزيع تلقائي بالعدد
+                  </button>
+                </div>
+              </div>
+
+              ${sortedCandidates.length === 0 ? `<div class="text-xs text-slate-500 text-center py-4">لا يوجد ممرضون مسجلون بعد — استخدم التوزيع التلقائي بالعدد أعلاه أو عند حفظ اسم موظف سيظهر هنا.</div>` : `
+                <div class="space-y-2 max-h-72 overflow-y-auto">
+                  ${sortedCandidates.map(n => {
+                    const cnt = state.nurseBedCounts[n.id] || 0;
+                    return `
+                      <div class="p-3 rounded-xl border flex items-center justify-between gap-3 ${cnt > 0 ? "bg-teal-50/40 border-teal-200" : "bg-slate-50 border-slate-200"}">
+                        <div class="min-w-0">
+                          <div class="text-sm font-bold text-slate-900 truncate">${escapeHtml(n.name)}</div>
+                          <div class="text-[11px] text-slate-500">${escapeHtml(getDepartmentLabel(n.departmentId))}</div>
+                        </div>
+                        <div class="flex items-center gap-1.5 shrink-0">
+                          <button type="button" data-action="adj-nurse-bed" data-id="${escapeHtml(n.id)}" data-delta="-1" class="w-8 h-8 rounded-lg border border-slate-200 bg-white font-bold">-</button>
+                          <span class="w-8 text-center text-sm font-mono-tabular font-bold">${cnt}</span>
+                          <button type="button" data-action="adj-nurse-bed" data-id="${escapeHtml(n.id)}" data-delta="1" class="w-8 h-8 rounded-lg border border-slate-200 bg-white font-bold">+</button>
+                        </div>
+                      </div>
+                    `;
+                  }).join("")}
+                </div>
+                <div class="flex flex-wrap justify-between gap-2 pt-2">
+                  <button type="button" data-action="split-beds-equally" class="min-h-[40px] px-4 py-1.5 bg-slate-100 text-slate-800 text-xs font-semibold rounded-xl">توزيع 20 سرير بالتساوي</button>
+                  <button type="button" data-action="save-custom-beds" ${totalAllocated === 0 ? "disabled" : ""} class="min-h-[40px] px-5 py-1.5 bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white text-xs font-semibold rounded-xl">حفظ وتطبيق التوزيع</button>
+                </div>
+              `}
+            </div>
+          `}
+
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 bg-white border border-slate-200 rounded-2xl p-4">
+            <div class="flex flex-wrap items-center gap-5 text-xs sm:text-sm">
+              <span>الإجمالي: <strong class="font-mono-tabular">20</strong></span>
+              <span class="text-emerald-700">فارغ: <strong class="font-mono-tabular">${empty}</strong></span>
+              <span class="text-amber-700">مشغول: <strong class="font-mono-tabular">${occupied}</strong></span>
+              <span class="text-rose-700">متابعة: <strong class="font-mono-tabular">${followup}</strong></span>
+            </div>
+            <div class="flex items-center gap-1 p-1 bg-slate-100 rounded-xl self-start">
+              ${[
+                { id: "all", label: "الكل" },
+                { id: "empty", label: "فارغ" },
+                { id: "occupied", label: "مشغول" },
+                { id: "followup", label: "متابعة" }
+              ].map(f => `
+                <button type="button" data-action="set-bed-filter" data-val="${f.id}"
+                  class="min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg ${state.bedStatusFilter === f.id ? "bg-white text-slate-900 shadow-sm" : "text-slate-600"}">
+                  ${f.label}
+                </button>
+              `).join("")}
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            ${filtered.map(bed => {
+              const badgeCls = bed.status === "empty"
+                ? "bg-emerald-50 text-emerald-700 border-slate-200"
+                : bed.status === "occupied"
+                ? "bg-amber-50 text-amber-800 border-amber-200"
+                : "bg-rose-50 text-rose-800 border-rose-300";
+              const statusTxt = bed.status === "empty" ? "فارغ" : bed.status === "occupied" ? "مشغول" : "يحتاج متابعة";
+              return `
+                <div class="bg-white border rounded-2xl p-4 space-y-3 ${bed.status === "followup" ? "border-rose-300" : bed.status === "occupied" ? "border-amber-200" : "border-slate-200"}">
+                  <div class="flex items-center justify-between">
+                    <div class="text-base font-bold font-mono-tabular">سرير ${bed.bedNumber}</div>
+                    <span class="text-xs font-semibold px-2 py-0.5 rounded-md ${badgeCls}">${statusTxt}</span>
+                  </div>
+                  <div class="flex items-center justify-between text-xs">
+                    <span class="text-slate-500">المسؤول:</span>
+                    <span class="font-semibold text-slate-800 truncate">${escapeHtml(bed.assignedStaffName || "غير معين")}</span>
+                  </div>
+                  ${canEdit ? `
+                    <div class="grid grid-cols-3 gap-1 pt-2 border-t border-slate-100">
+                      ${[
+                        { s: "empty", l: "فارغ", act: "bg-emerald-600 text-white border-emerald-600" },
+                        { s: "occupied", l: "مشغول", act: "bg-amber-600 text-white border-amber-600" },
+                        { s: "followup", l: "متابعة", act: "bg-rose-600 text-white border-rose-600" }
+                      ].map(btn => `
+                        <button type="button" data-action="set-bed-status" data-bed="${bed.bedNumber}" data-status="${btn.s}"
+                          class="min-h-[34px] text-[11px] font-semibold rounded-lg border ${bed.status === btn.s ? btn.act : "bg-white text-slate-600 border-slate-200"}">
+                          ${btn.l}
+                        </button>
+                      `).join("")}
+                    </div>
+                  ` : ""}
+                  ${isAdmin ? `
+                    <button type="button" data-action="open-transfer-bed" data-bed="${bed.bedNumber}"
+                      class="w-full min-h-[34px] text-xs font-medium bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg text-slate-700">
+                      نقل السرير يدوياً
+                    </button>
+                  ` : ""}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderRotationsView() {
+      const deptId = state.activeRotDept;
+      const rot = state.rotations[deptId];
+      const isAdmin = state.role === "admin";
+      const deptStaff = state.staff.filter(s => s.departmentId === deptId);
+      const user = getCurrentUser();
+
+      return `
+        <div class="space-y-6">
+          <div>
+            <h2 class="text-xl font-bold text-slate-900">تقسيم الوقت وتدوير الفترات</h2>
+            <p class="mt-1 text-xs text-slate-500">يشمل جميع الأقسام الستة مع خيار الشفتين (واجب أول / واجب ثاني / نصف + واحد)</p>
+          </div>
+
+          <div class="flex flex-wrap gap-1.5 p-1.5 bg-slate-100 rounded-xl">
+            ${DEPARTMENTS.map(d => `
+              <button type="button" data-action="set-rot-dept" data-val="${d.id}"
+                class="min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg ${deptId === d.id ? "bg-white text-slate-900 shadow-sm" : "text-slate-600"}">
+                ${escapeHtml(d.name)}
+              </button>
+            `).join("")}
+          </div>
+
+          ${isAdmin ? `
+            <div class="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+              <div class="text-sm font-bold text-slate-900 pb-2 border-b border-slate-100">إعدادات التدوير — ${escapeHtml(getDepartmentLabel(deptId))}</div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">تاريخ الخفارة</label>
+                  <input id="rot-date" type="date" value="${escapeHtml(state.rotShiftDate)}" class="w-full min-h-[42px] px-3 border border-slate-200 rounded-xl text-sm font-mono-tabular" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">بداية الخفارة</label>
+                  <input id="rot-start" type="time" value="${escapeHtml(state.rotStart)}" class="w-full min-h-[42px] px-3 border border-slate-200 rounded-xl text-sm font-mono-tabular" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">المدة الكلية</label>
+                  <div class="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+                    ${[12, 24].map(hr => `
+                      <button type="button" data-action="set-rot-dur" data-val="${hr}" class="min-h-[34px] text-xs font-semibold rounded-lg ${state.rotDuration === hr ? "bg-white text-slate-900 shadow-sm" : "text-slate-600"}">${hr} ساعة</button>
+                    `).join("")}
+                  </div>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">الموظفون بكل فترة</label>
+                  <input id="rot-staff-per" type="number" min="1" max="20" value="${state.rotStaffPerPeriod}" class="w-full min-h-[42px] px-3 border border-slate-200 rounded-xl text-sm font-mono-tabular" />
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-xs font-semibold text-slate-600 ml-2">مدة الفترة:</span>
+                  ${[1, 2, 3, 4, 6, 8, 12].map(hr => `
+                    <button type="button" data-action="set-rot-period" data-val="${hr}" class="min-h-[36px] px-2.5 text-xs font-mono-tabular font-semibold rounded-lg border ${state.rotPeriodHours === hr ? "bg-slate-900 text-white border-slate-900" : "bg-slate-50 text-slate-700 border-slate-200"}">${hr} س</button>
+                  `).join("")}
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button type="button" data-action="toggle-rot-split" class="min-h-[40px] px-3.5 py-2 rounded-xl border text-xs font-semibold ${state.rotSplitIntoTwo ? "bg-teal-50 border-teal-300 text-teal-900" : "bg-slate-50 border-slate-200 text-slate-700"}">
+                    ${state.rotSplitIntoTwo ? "تقسيم الشفتين: مفعّل" : "تقسيم الشفت إلى قسمين"}
+                  </button>
+                  <button type="button" data-action="generate-rotation" class="min-h-[40px] px-5 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-xl">
+                    تدوير وحفظ الجدول
+                  </button>
+                </div>
+              </div>
+
+              ${state.rotSplitIntoTwo ? `
+                <div class="pt-3 border-t border-slate-100 space-y-2">
+                  <div class="text-xs font-bold text-slate-800">توزيع موظفي القسم على الشفتين (${deptStaff.length} موظف)</div>
+                  ${deptStaff.length === 0 ? `<div class="text-xs text-slate-500">لا يوجد موظفون مسجلون في هذا القسم بعد.</div>` : deptStaff.map((m, i) => {
+                    const role = state.rotSplitRoles[m.id] || (i % 2 === 0 ? "first" : "second");
+                    return `
+                      <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-sm font-bold text-slate-900">${escapeHtml(m.name)}</span>
+                        <div class="grid grid-cols-3 gap-1 p-1 bg-white border border-slate-200 rounded-lg">
+                          ${[
+                            { id: "first", l: "واجب أول" },
+                            { id: "second", l: "واجب ثاني" },
+                            { id: "half_plus_one", l: "نصف + واحد" }
+                          ].map(opt => `
+                            <button type="button" data-action="set-split-role" data-id="${escapeHtml(m.id)}" data-val="${opt.id}"
+                              class="px-2.5 py-1 text-xs font-semibold rounded ${role === opt.id ? (opt.id === "half_plus_one" ? "bg-amber-600 text-white" : "bg-teal-700 text-white") : "text-slate-600"}">
+                              ${opt.l}
+                            </button>
+                          `).join("")}
+                        </div>
+                      </div>
+                    `;
+                  }).join("")}
+                </div>
+              ` : ""}
+            </div>
+          ` : ""}
+
+          <div class="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 class="text-sm font-bold text-slate-900">جدول الفترات الزمنية — ${escapeHtml(getDepartmentLabel(deptId))}</h3>
+              ${rot ? `<span class="text-xs text-slate-500 font-mono-tabular">${escapeHtml(rot.shiftDate)} · كل ${rot.periodHours} س</span>` : ""}
+            </div>
+            ${!rot || !rot.slots || rot.slots.length === 0 ? `
+              <div class="p-10 text-center text-sm text-slate-500">لا يوجد جدول فترات محفوظ لهذا القسم حالياً.</div>
+            ` : `
+              <div class="overflow-x-auto">
+                <table class="w-full text-right border-collapse">
+                  <thead>
+                    <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                      <th class="py-3 px-4">الفترة</th>
+                      <th class="py-3 px-4">الوقت</th>
+                      ${rot.splitIntoTwo ? `<th class="py-3 px-4">القسم</th>` : ""}
+                      <th class="py-3 px-4">المناوبون</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-100 text-sm">
+                    ${rot.slots.map(slot => {
+                      const meIn = (slot.assignedStaff || []).some(s => s.id === user.id);
+                      return `
+                        <tr class="${meIn ? "bg-teal-50/70" : ""}">
+                          <td class="py-3 px-4 font-mono-tabular font-bold">#${slot.slotIndex}</td>
+                          <td class="py-3 px-4 font-mono-tabular font-semibold whitespace-nowrap">${escapeHtml(slot.startTime)} – ${escapeHtml(slot.endTime)}</td>
+                          ${rot.splitIntoTwo ? `<td class="py-3 px-4 text-xs text-slate-600">${escapeHtml(slot.halfLabel || "-")}</td>` : ""}
+                          <td class="py-3 px-4">
+                            <div class="flex flex-wrap gap-1.5">
+                              ${(slot.assignedStaff || []).map(p => `
+                                <span class="text-xs px-2.5 py-1 rounded-lg border ${p.id === user.id ? "bg-teal-700 text-white border-teal-700" : "bg-slate-50 text-slate-800 border-slate-200"}">
+                                  ${escapeHtml(p.name)}${p.roleLabel ? ` (${escapeHtml(p.roleLabel)})` : ""}
+                                </span>
+                              `).join("")}
+                            </div>
+                          </td>
+                        </tr>
+                      `;
+                    }).join("")}
+                  </tbody>
+                </table>
+              </div>
+            `}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderScheduleView() {
+      const startMs = new Date((state.scheduleStartDate || SCHEDULE_ANCHOR_DATE) + "T00:00:00Z").getTime();
+      const rows = [];
+      if (!isNaN(startMs)) {
+        for (let i = 0; i < state.scheduleDays; i++) {
+          const iso = new Date(startMs + i * 86400000).toISOString().slice(0, 10);
+          if (!isShiftDay(iso)) continue;
+          const fmt = formatArabicDate(iso);
+          const approvedLeaves = state.leaves.filter(l => l.status === "approved" && l.shiftDate === iso);
+          rows.push({ date: iso, dayName: fmt.dayName, dateLabel: fmt.dateLabel, approvedLeaves });
+        }
+      }
+      const isAdmin = state.role === "admin";
+
+      return `
+        <div class="space-y-6">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h2 class="text-xl font-bold text-slate-900">جدول الخفارات</h2>
+              <p class="mt-1 text-xs text-slate-500">خفارة كل 4 أيام من 6 ديسمبر 2026 — الكل يلزم في الخفارة</p>
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              ${[28, 56, 90].map(d => `
+                <button type="button" data-action="set-sched-days" data-val="${d}" class="min-h-[38px] px-3 text-xs font-semibold rounded-xl border ${state.scheduleDays === d ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-700 border-slate-200"}">
+                  ${d === 28 ? "4 أسابيع" : d === 56 ? "8 أسابيع" : "3 أشهر"}
+                </button>
+              `).join("")}
+            </div>
+          </div>
+
+          <div class="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div class="overflow-x-auto max-h-96">
+              <table class="w-full text-right border-collapse">
+                <thead class="sticky top-0 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                  <tr><th class="py-3 px-4">اليوم</th><th class="py-3 px-4">التاريخ</th><th class="py-3 px-4">النظام</th><th class="py-3 px-4">المجازون</th></tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 text-sm">
+                  ${rows.map(r => `
+                    <tr>
+                      <td class="py-3 px-4 font-semibold">${escapeHtml(r.dayName)}</td>
+                      <td class="py-3 px-4">${escapeHtml(r.dateLabel)} <span class="text-xs text-slate-400 font-mono-tabular">(${r.date})</span></td>
+                      <td class="py-3 px-4"><span class="px-2 py-0.5 rounded-lg text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200">كامل الكادر</span></td>
+                      <td class="py-3 px-4 text-xs">${r.approvedLeaves.length === 0 ? `<span class="text-slate-400">لا يوجد</span>` : r.approvedLeaves.map(lv => `<span class="inline-block ml-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900">${escapeHtml(lv.staffName)}</span>`).join("")}</td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+            <h3 class="text-base font-bold text-slate-900">كادر الخفارة المسجل (${state.staff.length} موظف)</h3>
+            ${isAdmin ? `
+              <form id="add-staff-form" class="p-3.5 bg-slate-50 border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-4 gap-2">
+                <input name="name" type="text" required placeholder="الاسم الثلاثي" class="min-h-[40px] px-3 bg-white border border-slate-200 rounded-lg text-sm" />
+                <input name="phone" type="tel" dir="ltr" placeholder="07701234567" class="min-h-[40px] px-3 bg-white border border-slate-200 rounded-lg text-sm font-mono-tabular text-right" />
+                <select name="departmentId" class="min-h-[40px] px-3 bg-white border border-slate-200 rounded-lg text-sm">
+                  ${DEPARTMENTS.map(d => `<option value="${d.id}">${escapeHtml(d.name)}</option>`).join("")}
+                </select>
+                <button type="submit" class="min-h-[40px] px-4 bg-teal-700 text-white text-xs font-semibold rounded-lg">إضافة موظف</button>
+              </form>
+            ` : ""}
+            <div class="overflow-x-auto">
+              <table class="w-full text-right border-collapse">
+                <thead><tr class="border-b border-slate-200 text-xs text-slate-500"><th class="py-2 px-3">الاسم</th><th class="py-2 px-3">القسم</th>${isAdmin ? `<th class="py-2 px-3">إجراء</th>` : ""}</tr></thead>
+                <tbody class="divide-y divide-slate-100 text-sm">
+                  ${state.staff.map(m => `
+                    <tr>
+                      <td class="py-2.5 px-3 font-semibold">${escapeHtml(m.name)}</td>
+                      <td class="py-2.5 px-3 text-slate-600">${escapeHtml(getDepartmentLabel(m.departmentId))}</td>
+                      ${isAdmin ? `<td class="py-2.5 px-3"><button type="button" data-action="delete-staff" data-id="${escapeHtml(m.id)}" class="text-xs text-rose-600 font-semibold">حذف</button></td>` : ""}
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderLeavesView() {
+      const isAdmin = state.role === "admin";
+      const user = getCurrentUser();
+      const [yStr, mStr] = state.leaveMonth.split("-");
+      const daysInMonth = new Date(Date.UTC(Number(yStr), Number(mStr), 0)).getUTCDate() || 30;
+      const datesInMonth = [];
+      for (let d = 1; d <= daysInMonth; d++) {
+        const iso = yStr + "-" + mStr + "-" + String(d).padStart(2, "0");
+        if (isShiftDay(iso)) datesInMonth.push({ iso, ...formatArabicDate(iso) });
+      }
+      const effDate = state.leaveShiftDate && datesInMonth.some(d => d.iso === state.leaveShiftDate)
+        ? state.leaveShiftDate
+        : (datesInMonth[0] ? datesInMonth[0].iso : "");
+
+      const visible = state.leaves.filter(l => (isAdmin || l.staffId === user.id) && (state.leaveStatusFilter === "all" || l.status === state.leaveStatusFilter));
+
+      return `
+        <div class="space-y-6">
+          <div>
+            <h2 class="text-xl font-bold text-slate-900">إدارة الإجازات</h2>
+            <p class="mt-1 text-xs text-slate-500">اعتيادية · بديل · مرضية — مع إصدار وصل موافقة للطباعة</p>
+          </div>
+
+          <form id="leave-form" class="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">الشهر</label>
+                <input id="leave-month-input" type="month" value="${escapeHtml(state.leaveMonth)}" class="w-full min-h-[42px] px-3 border border-slate-200 rounded-xl text-sm font-mono-tabular" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">تاريخ الخفارة</label>
+                <select name="shiftDate" class="w-full min-h-[42px] px-3 border border-slate-200 rounded-xl text-sm">
+                  ${datesInMonth.map(d => `<option value="${d.iso}" ${d.iso === effDate ? "selected" : ""}>${escapeHtml(d.dayName)} ${escapeHtml(d.dateLabel)}</option>`).join("")}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">النوع</label>
+                <div class="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl">
+                  ${["regular", "substitute", "sick"].map(t => `
+                    <button type="button" data-action="set-leave-type" data-val="${t}" class="min-h-[34px] text-xs font-semibold rounded-lg ${state.leaveType === t ? "bg-white text-slate-900 shadow-sm" : "text-slate-600"}">${getLeaveTypeLabel(t)}</button>
+                  `).join("")}
+                </div>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              ${state.leaveType === "substitute" ? `<input name="substituteName" type="text" placeholder="اسم الموظف البديل" class="min-h-[42px] px-3 border border-slate-200 rounded-xl text-sm" />` : ""}
+              <input name="notes" type="text" placeholder="ملاحظات إضافية (اختياري)..." class="${state.leaveType === "substitute" ? "" : "sm:col-span-2"} min-h-[42px] px-3 border border-slate-200 rounded-xl text-sm" />
+            </div>
+            <div class="flex justify-end">
+              <button type="submit" class="min-h-[42px] px-5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-xl">تقديم طلب الإجازة</button>
+            </div>
+          </form>
+
+          <div class="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <h3 class="text-sm font-bold text-slate-900">سجل الإجازات (${visible.length})</h3>
+              <div class="flex gap-1 p-1 bg-slate-100 rounded-xl">
+                ${[
+                  { id: "all", l: "الكل" },
+                  { id: "pending", l: "قيد المراجعة" },
+                  { id: "approved", l: "المقبولة" },
+                  { id: "rejected", l: "المرفوضة" }
+                ].map(f => `
+                  <button type="button" data-action="set-leave-filter" data-val="${f.id}" class="min-h-[32px] px-2.5 text-xs font-semibold rounded-lg ${state.leaveStatusFilter === f.id ? "bg-white text-slate-900 shadow-sm" : "text-slate-600"}">${f.l}</button>
+                `).join("")}
+              </div>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-right border-collapse">
+                <thead><tr class="bg-slate-50 border-b border-slate-200 text-xs text-slate-600"><th class="py-3 px-4">الموظف</th><th class="py-3 px-4">التاريخ</th><th class="py-3 px-4">النوع</th><th class="py-3 px-4">الحالة</th><th class="py-3 px-4">إجراء</th></tr></thead>
+                <tbody class="divide-y divide-slate-100 text-sm">
+                  ${visible.map(lv => `
+                    <tr>
+                      <td class="py-3 px-4 font-semibold">${escapeHtml(lv.staffName)}</td>
+                      <td class="py-3 px-4 text-xs font-mono-tabular">${escapeHtml(lv.shiftDate)}</td>
+                      <td class="py-3 px-4 text-xs">${escapeHtml(getLeaveTypeLabel(lv.type))}</td>
+                      <td class="py-3 px-4 text-xs font-semibold">${escapeHtml(getLeaveStatusLabel(lv.status))}</td>
+                      <td class="py-3 px-4">
+                        <div class="flex items-center gap-1.5">
+                          ${isAdmin && lv.status === "pending" ? `
+                            <button type="button" data-action="review-leave" data-id="${escapeHtml(lv.id)}" data-val="approved" class="px-2.5 py-1 bg-emerald-600 text-white text-xs rounded-lg">موافقة</button>
+                            <button type="button" data-action="review-leave" data-id="${escapeHtml(lv.id)}" data-val="rejected" class="px-2.5 py-1 bg-rose-600 text-white text-xs rounded-lg">رفض</button>
+                          ` : ""}
+                          ${lv.status === "approved" ? `<button type="button" data-action="open-receipt" data-id="${escapeHtml(lv.id)}" class="px-2.5 py-1 bg-slate-900 text-white text-xs rounded-lg">وصل PDF</button>` : ""}
+                        </div>
+                      </td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderAppreciationView() {
+      const user = getCurrentUser();
+      const recipients = [
+        ...ADMINS.filter(a => a.id !== user.id).map(a => ({ id: a.id, label: a.name + " — مسؤول القسم" })),
+        ...state.staff.filter(s => s.id !== user.id).map(s => ({ id: s.id, label: s.name + " — " + getDepartmentLabel(s.departmentId) }))
+      ];
+
+      return `
+        <div class="space-y-6">
+          <div>
+            <h2 class="text-xl font-bold text-slate-900">كتب الشكر والتقدير</h2>
+            <p class="mt-1 text-xs text-slate-500">تقديم رسائل الشكر والتقدير للزملاء والمسؤولين</p>
+          </div>
+          <form id="appreciation-form" class="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1.5">توجيه الشكر إلى</label>
+              <select name="recipientId" class="w-full min-h-[42px] px-3.5 border border-slate-200 rounded-xl text-sm">
+                ${recipients.length === 0 ? `<option value="">لا يوجد مستلمون حالياً</option>` : recipients.map(r => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.label)}</option>`).join("")}
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1.5">رسالة الشكر</label>
+              <textarea name="message" rows="3" required placeholder="اكتب كلمات الشكر والتقدير..." class="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm"></textarea>
+            </div>
+            <div class="flex justify-end">
+              <button type="submit" ${recipients.length === 0 ? "disabled" : ""} class="min-h-[42px] px-5 bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white text-xs font-semibold rounded-xl">إرسال كتاب الشكر</button>
+            </div>
+          </form>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            ${state.appreciations.map(item => `
+              <div class="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+                <div class="text-xs text-slate-500">إلى: <strong class="text-slate-900">${escapeHtml(item.recipientName)}</strong> · ${escapeHtml(item.recipientRoleLabel)}</div>
+                <p class="text-sm text-slate-800 whitespace-pre-line">${escapeHtml(item.message)}</p>
+                <div class="pt-2 border-t border-slate-100 flex justify-between text-xs text-slate-500">
+                  <span>من: ${escapeHtml(item.senderName)}</span>
+                  <span class="font-mono-tabular">${escapeHtml(formatDateTime(item.createdAt))}</span>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderModals() {
+      const root = document.getElementById("modal-root");
+      if (!root) return;
+      let html = "";
+
+      // نافذة التنبيه الفوري المنبثقة
+      if (state.liveAlertModal) {
+        const m = state.liveAlertModal;
+        const isAnn = m.kind === "announcement";
+        const d = m.data;
+        html = `
+          <div class="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+            <div class="bg-white border border-slate-200 rounded-2xl w-full max-w-md p-6 space-y-4 shadow-2xl">
+              <div class="flex items-start justify-between gap-3">
+                <div>
+                  <div class="text-xs font-bold text-teal-700">${isAnn ? "تنبيه إداري فوري جديد" : "رسالة جديدة (" + escapeHtml(getFeedbackTypeMeta(d.type).label) + ")"}</div>
+                  <h3 class="text-base font-bold text-slate-900 mt-0.5">${escapeHtml(isAnn ? d.title : (d.isAnonymous ? "من: مجهول" : "من: " + d.senderName))}</h3>
+                </div>
+                <button type="button" data-action="close-live-modal" class="w-9 h-9 rounded-lg text-slate-400 hover:bg-slate-100 font-bold">✕</button>
+              </div>
+              <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 leading-relaxed whitespace-pre-line max-h-60 overflow-y-auto">${escapeHtml(d.message)}</div>
+              <div class="flex items-center gap-2.5">
+                ${isAnn ? `
+                  <button type="button" data-action="modal-ack-ann" class="flex-1 min-h-[42px] px-4 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-xl">تم الاطلاع</button>
+                  <button type="button" data-action="modal-open-ann" class="min-h-[42px] px-4 border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl">فتح التبليغات</button>
+                ` : `
+                  <button type="button" data-action="modal-open-fb" class="flex-1 min-h-[42px] px-4 bg-slate-900 text-white text-xs font-semibold rounded-xl">عرض في الملاحظات والشكاوى</button>
+                  <button type="button" data-action="close-live-modal" class="min-h-[42px] px-4 border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl">إغلاق</button>
+                `}
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (state.showSettingsModal) {
+        const cfg = state.firebaseConfig;
+        html = `
+          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+            <div class="bg-white border border-slate-200 rounded-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6 space-y-4">
+              <div class="flex items-center justify-between">
+                <h3 class="text-base font-bold text-slate-900">إعدادات الربط مع Firebase Realtime Database</h3>
+                <button type="button" data-action="close-settings" class="w-9 h-9 rounded-lg text-slate-500 hover:bg-slate-100 font-bold">✕</button>
+              </div>
+              <div class="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
+                <div class="font-bold">الحالة: ${state.rtdbConnected ? "متصل مباشرة بقاعدة البيانات الفورية" : "جاري الاتصال..."}</div>
+                <div class="font-mono-tabular break-all" dir="ltr">${escapeHtml(cfg.databaseURL)}</div>
+              </div>
+              ${state.fbTestResult ? `
+                <div class="p-3 rounded-xl text-xs font-semibold ${state.fbTestResult.ok ? "bg-teal-50 text-teal-900 border border-teal-200" : "bg-rose-50 text-rose-800 border border-rose-200"}">${escapeHtml(state.fbTestResult.message)}</div>
+              ` : ""}
+              <form id="firebase-config-form" class="space-y-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Database URL</label>
+                  <input name="databaseURL" dir="ltr" required value="${escapeHtml(cfg.databaseURL)}" class="w-full min-h-[40px] px-3 border border-slate-200 rounded-xl text-xs font-mono-tabular" />
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">Project ID</label>
+                    <input name="projectId" dir="ltr" required value="${escapeHtml(cfg.projectId)}" class="w-full min-h-[40px] px-3 border border-slate-200 rounded-xl text-xs font-mono-tabular" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">API Key</label>
+                    <input name="apiKey" dir="ltr" required value="${escapeHtml(cfg.apiKey)}" class="w-full min-h-[40px] px-3 border border-slate-200 rounded-xl text-xs font-mono-tabular" />
+                  </div>
+                </div>
+                <div class="flex flex-wrap gap-2 pt-2">
+                  <button type="button" data-action="test-fb-conn" class="min-h-[40px] px-3.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-xl">فحص الاتصال</button>
+                  <button type="button" data-action="reset-fb-cfg" class="min-h-[40px] px-3.5 border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl">استعادة الافتراضي</button>
+                  <button type="submit" class="flex-1 min-h-[40px] px-4 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-xl">حفظ وتطبيق الإعدادات</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      } else if (state.transferBedModal) {
+        const bedNum = state.transferBedModal;
+        html = `
+          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+            <form id="transfer-bed-form" class="bg-white border border-slate-200 rounded-2xl w-full max-w-md p-6 space-y-4">
+              <div class="flex items-center justify-between">
+                <h3 class="text-base font-bold">نقل سرير رقم ${bedNum}</h3>
+                <button type="button" data-action="close-transfer-bed" class="w-8 h-8 rounded-lg text-slate-500">✕</button>
+              </div>
+              <select name="staffId" class="w-full min-h-[42px] px-3 border border-slate-200 rounded-xl text-sm">
+                <option value="">-- اختر الموظف أو اكتب اسمه --</option>
+                ${state.staff.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`).join("")}
+              </select>
+              <input name="customName" type="text" placeholder="أو اكتب اسم موظف آخر..." class="w-full min-h-[42px] px-3 border border-slate-200 rounded-xl text-sm" />
+              <div class="flex gap-2">
+                <button type="button" data-action="close-transfer-bed" class="flex-1 min-h-[42px] border border-slate-200 rounded-xl text-sm">إلغاء</button>
+                <button type="submit" class="flex-1 min-h-[42px] bg-teal-700 text-white rounded-xl text-sm font-semibold">تأكيد النقل</button>
+              </div>
+            </form>
+          </div>
+        `;
+      } else if (state.receiptModalLeave) {
+        const lv = state.receiptModalLeave;
+        html = `
+          <div class="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+            <div class="bg-white rounded-2xl w-full max-w-md p-5 space-y-4">
+              <div id="printable-leave-receipt" class="border border-slate-300 rounded-xl p-5 bg-white space-y-3">
+                <div class="text-center border-b border-slate-200 pb-3">
+                  <div class="text-xs text-slate-500">إدارة قسم الطوارئ</div>
+                  <div class="text-base font-bold">وصل موافقة إجازة خفارة</div>
+                  <div class="text-xs font-mono-tabular text-slate-500">${escapeHtml(lv.receiptNumber)}</div>
+                </div>
+                <div class="space-y-2 text-sm">
+                  <div class="flex justify-between"><span>الموظف:</span><strong>${escapeHtml(lv.staffName)}</strong></div>
+                  <div class="flex justify-between"><span>القسم:</span><span>${escapeHtml(getDepartmentLabel(lv.departmentId))}</span></div>
+                  <div class="flex justify-between"><span>النوع:</span><span>${escapeHtml(getLeaveTypeLabel(lv.type))}</span></div>
+                  <div class="flex justify-between"><span>التاريخ:</span><span class="font-mono-tabular">${escapeHtml(lv.shiftDate)}</span></div>
+                  <div class="flex justify-between"><span>الاعتماد:</span><span class="font-bold text-emerald-700">${escapeHtml(lv.reviewedByName || "إدارة القسم")}</span></div>
+                </div>
+              </div>
+              <div class="flex gap-2 no-print">
+                <button type="button" data-action="close-receipt" class="flex-1 min-h-[42px] border border-slate-200 rounded-xl text-sm">إغلاق</button>
+                <button type="button" onclick="window.print()" class="flex-1 min-h-[42px] bg-teal-700 text-white rounded-xl text-sm font-semibold">طباعة / PDF</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      root.innerHTML = html;
+    }
+
+    function render() {
+      const appEl = document.getElementById("app");
+      if (!appEl) return;
+      const user = getCurrentUser();
+      const activeNav = NAV_ITEMS.find(n => n.id === state.activeTab) || NAV_ITEMS[0];
+
+      let mainBody = "";
+      if (state.activeTab === "announcements") mainBody = renderAnnouncementsView();
+      else if (state.activeTab === "feedback") mainBody = renderFeedbackView();
+      else if (state.activeTab === "beds") mainBody = renderBedsView();
+      else if (state.activeTab === "rotations") mainBody = renderRotationsView();
+      else if (state.activeTab === "schedule") mainBody = renderScheduleView();
+      else if (state.activeTab === "leaves") mainBody = renderLeavesView();
+      else if (state.activeTab === "appreciation") mainBody = renderAppreciationView();
+
+      const roleSwitcherHtml = `
+        <div class="inline-flex p-1 bg-slate-100 rounded-xl text-xs font-semibold">
+          <button type="button" data-action="switch-role" data-val="staff"
+            class="min-h-[32px] px-3 rounded-lg transition-colors ${state.role === "staff" ? "bg-white text-teal-800 shadow-sm" : "text-slate-600"}">
+            واجهة الموظف
+          </button>
+          <button type="button" data-action="switch-role" data-val="admin"
+            class="min-h-[32px] px-3 rounded-lg transition-colors ${state.role === "admin" ? "bg-slate-900 text-white shadow-sm" : "text-slate-600"}">
+            واجهة المسؤول
+          </button>
+        </div>
+      `;
+
+      appEl.innerHTML = `
+        <div class="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
+          <!-- Sidebar (Desktop) -->
+          <aside class="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 lg:right-0 bg-white border-l border-slate-200 z-30">
+            <div class="p-5 border-b border-slate-200 flex items-center gap-3">
+              <div class="w-9 h-9 rounded-xl bg-teal-700 text-white font-bold flex items-center justify-center shrink-0">ER</div>
+              <div class="min-w-0">
+                <div class="text-sm font-bold text-slate-900 truncate">قسم الطوارئ</div>
+                <div class="flex items-center gap-1.5 text-[11px] text-slate-500">
+                  <span id="rtdb-status-dot" class="w-2 h-2 rounded-full ${state.rtdbConnected ? "bg-emerald-500" : "bg-amber-400"}"></span>
+                  <span id="rtdb-status-text">${state.rtdbConnected ? "متصل فورياً" : "جاري الربط..."}</span>
+                </div>
+              </div>
+            </div>
+            <nav class="flex-1 p-3 space-y-1 overflow-y-auto">
+              ${NAV_ITEMS.map(item => {
+                const active = state.activeTab === item.id;
+                const badge = getBadgeForTab(item.id);
+                return `
+                  <button type="button" data-action="set-tab" data-val="${item.id}"
+                    class="w-full min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-semibold flex items-center justify-between transition-colors ${
+                      active ? "bg-teal-700 text-white" : "text-slate-700 hover:bg-slate-100"
+                    }">
+                    <span>${item.label}</span>
+                    ${badge > 0 ? `<span class="min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-mono-tabular font-bold flex items-center justify-center ${active ? "bg-white text-teal-800" : "bg-rose-600 text-white"}">${badge}</span>` : ""}
+                  </button>
+                `;
+              }).join("")}
+            </nav>
+            <div class="p-4 border-t border-slate-200 space-y-3">
+              <div class="text-xs">
+                <div class="font-bold text-slate-900 truncate">${escapeHtml(user.name)}</div>
+                <div class="text-slate-500">${state.role === "admin" ? "مسؤول النظام" : escapeHtml(getDepartmentLabel(user.departmentId))}</div>
+              </div>
+              <button type="button" data-action="open-settings" class="w-full min-h-[38px] px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg">
+                إعدادات Firebase
+              </button>
+            </div>
+          </aside>
+
+          <!-- Main Area -->
+          <div class="flex-1 lg:pr-64 flex flex-col min-h-screen">
+            <header class="sticky top-0 z-20 h-14 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="lg:hidden w-7 h-7 rounded-lg bg-teal-700 text-white text-xs font-bold flex items-center justify-center shrink-0">ER</span>
+                <span class="text-sm sm:text-base font-bold text-slate-900 truncate">${activeNav.label}</span>
+              </div>
+              <div class="flex items-center gap-2">
+                ${roleSwitcherHtml}
+                <button type="button" data-action="open-settings" class="lg:hidden min-h-[34px] px-2.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700">
+                  Firebase
+                </button>
+              </div>
+            </header>
+
+            <main class="flex-1 p-4 sm:p-6 lg:p-8 pb-24 lg:pb-10 max-w-6xl w-full mx-auto">
+              ${state.rtdbError ? `<div class="mb-4 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs sm:text-sm">${escapeHtml(state.rtdbError)}</div>` : ""}
+              ${renderStaffIdentityBar()}
+              ${mainBody}
+            </main>
+          </div>
+
+          <!-- Mobile Scrollable Bottom Nav (جميع التبويبات متاحة بلمسة واحدة) -->
+          <nav class="lg:hidden fixed bottom-0 left-0 right-0 z-30 h-16 bg-white border-t border-slate-200 flex items-center overflow-x-auto no-scrollbar px-1">
+            ${NAV_ITEMS.map(item => {
+              const active = state.activeTab === item.id;
+              const badge = getBadgeForTab(item.id);
+              return `
+                <button type="button" data-action="set-tab" data-val="${item.id}"
+                  class="relative min-w-[74px] flex-1 h-full flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold px-2 whitespace-nowrap ${
+                    active ? "text-teal-700 bg-teal-50/40" : "text-slate-500"
+                  }">
+                  <span>${item.mobile}</span>
+                  ${badge > 0 ? `<span class="absolute top-1.5 left-2 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-mono-tabular font-bold flex items-center justify-center">${badge}</span>` : ""}
+                </button>
+              `;
+            }).join("")}
+          </nav>
+        </div>
+      `;
+
+      renderModals();
+    }
+
+    // =========================================================================
+    // 8. معالجة الأحداث والنماذج بشكل موحد وسريع
+    // =========================================================================
+    document.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-action]");
+      if (!btn) return;
+      const action = btn.getAttribute("data-action");
+      const val = btn.getAttribute("data-val");
+      const id = btn.getAttribute("data-id");
+
+      try {
+        if (action === "set-tab") {
+          state.activeTab = val;
+          render();
+        } else if (action === "switch-role") {
+          state.role = val === "admin" ? "admin" : "staff";
+          localStorage.setItem(STORAGE_KEYS.role, state.role);
+          initFirebaseAndSubscribe();
+          render();
+        } else if (action === "mark-all-read") {
+          await markAllAnnouncementsRead();
+          showToast("تم الاطلاع وتصفير عداد الإشعارات");
+        } else if (action === "set-fb-type") {
+          state.feedbackType = val;
+          render();
+        } else if (action === "set-fb-anon") {
+          state.feedbackAnon = val === "true";
+          render();
+        } else if (action === "set-fb-filter") {
+          state.feedbackAdminFilter = val;
+          render();
+        } else if (action === "review-feedback") {
+          await markFeedbackReviewed(id);
+          showToast("تم تأكيد مراجعة الرسالة");
+        } else if (action === "set-bed-dept") {
+          state.activeBedDept = val;
+          syncNurseCountsFromBeds();
+          render();
+        } else if (action === "set-bed-filter") {
+          state.bedStatusFilter = val;
+          render();
+        } else if (action === "set-bed-status") {
+          const bedNum = Number(btn.getAttribute("data-bed"));
+          const status = btn.getAttribute("data-status");
+          const deptId = state.activeBedDept;
+          const nextBeds = state.beds[deptId].map(b => b.bedNumber === bedNum ? { ...b, status, updatedAt: new Date().toISOString() } : b);
+          state.beds[deptId] = nextBeds;
+          render();
+          await saveDepartmentBeds(deptId, nextBeds, state.bedMeta[deptId]);
+        } else if (action === "adj-nurse-bed") {
+          const delta = Number(btn.getAttribute("data-delta"));
+          const curr = state.nurseBedCounts[id] || 0;
+          const others = Object.values(state.nurseBedCounts).reduce((a, b) => a + (Number(b) || 0), 0) - curr;
+          const next = Math.max(0, Math.min(20 - others, curr + delta));
+          state.nurseBedCounts[id] = next;
+          render();
+        } else if (action === "split-beds-equally") {
+          if (state.staff.length === 0) return;
+          const n = Math.min(20, state.staff.length);
+          const base = Math.floor(20 / n), rem = 20 % n;
+          const next = {};
+          for (let i = 0; i < n; i++) next[state.staff[i].id] = base + (i < rem ? 1 : 0);
+          state.nurseBedCounts = next;
+          render();
+        } else if (action === "save-custom-beds") {
+          const deptId = state.activeBedDept;
+          const nextBeds = state.beds[deptId].map(b => ({ ...b, assignedStaffId: null, assignedStaffName: null, updatedAt: new Date().toISOString() }));
+          let cursor = 0, staffCount = 0;
+          state.staff.forEach(s => {
+            const cnt = state.nurseBedCounts[s.id] || 0;
+            if (cnt > 0) {
+              staffCount++;
+              for (let i = 0; i < cnt && cursor < 20; i++) {
+                nextBeds[cursor].assignedStaffId = s.id;
+                nextBeds[cursor].assignedStaffName = s.name;
+                cursor++;
+              }
+            }
+          });
+          await saveDepartmentBeds(deptId, nextBeds, { departmentId: deptId, shiftDate: state.bedShiftDate, staffCount, teamId: "A" });
+          showToast("تم حفظ وتطبيق توزيع الأسرة");
+        } else if (action === "auto-distribute-beds") {
+          const deptId = state.activeBedDept;
+          const inputEl = document.getElementById("quick-staff-count");
+          const count = Math.max(1, Math.min(20, Number(inputEl ? inputEl.value : state.quickStaffCount) || 5));
+          state.quickStaffCount = count;
+          const deptPool = state.staff.filter(s => s.departmentId === deptId);
+          const assignees = Array.from({ length: count }, (_, i) => deptPool[i] ? { id: deptPool[i].id, name: deptPool[i].name } : { id: "slot-" + (i + 1), name: "مناوب " + (i + 1) });
+          const nextBeds = state.beds[deptId].map(b => ({ ...b, assignedStaffId: null, assignedStaffName: null, updatedAt: new Date().toISOString() }));
+          const base = Math.floor(20 / count), rem = 20 % count;
+          let cursor = 0;
+          for (let s = 0; s < count; s++) {
+            const share = base + (s < rem ? 1 : 0);
+            for (let k = 0; k < share && cursor < 20; k++) {
+              nextBeds[cursor].assignedStaffId = assignees[s].id;
+              nextBeds[cursor].assignedStaffName = assignees[s].name;
+              cursor++;
+            }
+          }
+          await saveDepartmentBeds(deptId, nextBeds, { departmentId: deptId, shiftDate: state.bedShiftDate, staffCount: count, teamId: "A" });
+          showToast("تم إعادة توزيع الأسرة تلقائياً");
+        } else if (action === "open-transfer-bed") {
+          state.transferBedModal = Number(btn.getAttribute("data-bed"));
+          renderModals();
+        } else if (action === "close-transfer-bed") {
+          state.transferBedModal = null;
+          renderModals();
+        } else if (action === "set-rot-dept") {
+          state.activeRotDept = val;
+          render();
+        } else if (action === "set-rot-dur") {
+          state.rotDuration = Number(val) === 12 ? 12 : 24;
+          render();
+        } else if (action === "set-rot-period") {
+          state.rotPeriodHours = Number(val);
+          render();
+        } else if (action === "toggle-rot-split") {
+          state.rotSplitIntoTwo = !state.rotSplitIntoTwo;
+          render();
+        } else if (action === "set-split-role") {
+          state.rotSplitRoles[id] = val;
+          render();
+        } else if (action === "generate-rotation") {
+          const dEl = document.getElementById("rot-date");
+          const sEl = document.getElementById("rot-start");
+          const pEl = document.getElementById("rot-staff-per");
+          if (dEl) state.rotShiftDate = dEl.value;
+          if (sEl) state.rotStart = sEl.value;
+          if (pEl) state.rotStaffPerPeriod = Number(pEl.value) || 2;
+          const config = generateRotationSlots();
+          await saveTimeRotation(state.activeRotDept, config);
+          showToast("تم توليد وحفظ جدول الفترات بنجاح");
+        } else if (action === "set-sched-days") {
+          state.scheduleDays = Number(val);
+          render();
+        } else if (action === "delete-staff") {
+          await deleteStaffMember(id);
+          showToast("تم حذف الموظف");
+        } else if (action === "set-leave-type") {
+          state.leaveType = val;
+          render();
+        } else if (action === "set-leave-filter") {
+          state.leaveStatusFilter = val;
+          render();
+        } else if (action === "review-leave") {
+          await reviewLeaveRequest(id, val);
+          showToast(val === "approved" ? "تمت الموافقة على الإجازة" : "تم رفض الإجازة");
+        } else if (action === "open-receipt") {
+          state.receiptModalLeave = state.leaves.find(l => l.id === id) || null;
+          renderModals();
+        } else if (action === "close-receipt") {
+          state.receiptModalLeave = null;
+          renderModals();
+        } else if (action === "close-live-modal") {
+          state.liveAlertModal = null;
+          renderModals();
+        } else if (action === "modal-ack-ann") {
+          state.liveAlertModal = null;
+          await markAllAnnouncementsRead();
+        } else if (action === "modal-open-ann") {
+          state.liveAlertModal = null;
+          state.activeTab = "announcements";
+          render();
+        } else if (action === "modal-open-fb") {
+          state.liveAlertModal = null;
+          state.activeTab = "feedback";
+          render();
+        } else if (action === "open-settings") {
+          state.showSettingsModal = true;
+          renderModals();
+        } else if (action === "close-settings") {
+          state.showSettingsModal = false;
+          renderModals();
+        } else if (action === "test-fb-conn") {
+          await testFirebaseConnection();
+        } else if (action === "reset-fb-cfg") {
+          localStorage.removeItem(STORAGE_KEYS.fbConfig);
+          state.firebaseConfig = { ...DEFAULT_FIREBASE_CONFIG };
+          initFirebaseAndSubscribe();
+          showToast("تمت استعادة إعدادات Firebase الافتراضية");
+        }
+      } catch (err) {
+        showToast(err && err.message ? err.message : "حدث خطأ أثناء تنفيذ العملية", "error");
+      }
+    });
+
+    document.addEventListener("change", (e) => {
+      if (e.target && e.target.id === "leave-month-input") {
+        state.leaveMonth = e.target.value;
+        render();
+      }
+    });
+
+    document.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const form = e.target;
+      try {
+        if (form.id === "staff-profile-form") {
+          const name = form.staffName.value.trim() || "موظف الطوارئ";
+          const departmentId = form.staffDept.value;
+          state.staffProfile = { ...state.staffProfile, name, departmentId };
+          localStorage.setItem(STORAGE_KEYS.staffProfile, JSON.stringify(state.staffProfile));
+          await saveStaffProfileToRtdb(state.staffProfile);
+          showToast("تم حفظ بياناتك في قسم " + getDepartmentLabel(departmentId));
+          render();
+        } else if (form.id === "announcement-form") {
+          const title = form.title.value;
+          const target = form.target.value;
+          const message = form.message.value;
+          let recipientName = "الجميع";
+          if (target.startsWith("staff:")) {
+            const m = state.staff.find(s => s.id === target.slice(6));
+            recipientName = m ? m.name : "موظف محدد";
+          } else if (target !== "all") {
+            recipientName = getDepartmentLabel(target);
+          }
+          await publishAnnouncement(title, target, recipientName, message);
+          form.reset();
+          showToast("تم إرسال التبليغ إلى (" + recipientName + ") فورياً");
+        } else if (form.id === "feedback-form") {
+          const message = form.message.value;
+          const senderName = form.senderName ? form.senderName.value : state.staffProfile.name;
+          await submitFeedback(state.feedbackType, state.feedbackAnon, senderName, message);
+          form.message.value = "";
+          showToast("تم إرسال رسالتك إلى المسؤول بنجاح");
+        } else if (form.id === "add-staff-form") {
+          const member = {
+            id: uid("staff"),
+            name: form.name.value.trim(),
+            phone: form.phone.value.trim(),
+            departmentId: form.departmentId.value
+          };
+          await saveStaffProfileToRtdb(member);
+          form.reset();
+          showToast("تمت إضافة الموظف");
+        } else if (form.id === "leave-form") {
+          const sub = form.substituteName ? form.substituteName.value : "";
+          const notes = form.notes ? form.notes.value : "";
+          await createLeaveRequest(state.leaveType, form.shiftDate.value, sub, notes);
+          form.reset();
+          showToast("تم إرسال طلب الإجازة بنجاح");
+        } else if (form.id === "appreciation-form") {
+          await createAppreciationLetter(form.recipientId.value, form.message.value);
+          form.message.value = "";
+          showToast("تم نشر كتاب الشكر بنجاح");
+        } else if (form.id === "transfer-bed-form") {
+          const bedNum = state.transferBedModal;
+          const deptId = state.activeBedDept;
+          const stf = state.staff.find(s => s.id === form.staffId.value);
+          const targetName = stf ? stf.name : form.customName.value.trim();
+          if (!targetName) return showToast("يرجى اختيار موظف أو كتابة اسمه", "error");
+          const nextBeds = state.beds[deptId].map(b => b.bedNumber === bedNum
+            ? { ...b, assignedStaffId: stf ? stf.id : ("custom-" + targetName), assignedStaffName: targetName, updatedAt: new Date().toISOString() }
+            : b
+          );
+          state.transferBedModal = null;
+          await saveDepartmentBeds(deptId, nextBeds, state.bedMeta[deptId]);
+          showToast("تم نقل السرير رقم " + bedNum);
+        } else if (form.id === "firebase-config-form") {
+          const nextCfg = {
+            ...state.firebaseConfig,
+            databaseURL: form.databaseURL.value.trim(),
+            projectId: form.projectId.value.trim(),
+            apiKey: form.apiKey.value.trim()
+          };
+          state.firebaseConfig = nextCfg;
+          localStorage.setItem(STORAGE_KEYS.fbConfig, JSON.stringify(nextCfg));
+          initFirebaseAndSubscribe();
+          showToast("تم تحديث إعدادات Firebase Realtime Database وإعادة الربط");
+          render();
+        }
+      } catch (err) {
+        showToast(err && err.message ? err.message : "تعذر إتمام العملية", "error");
+      }
+    });
+
+    // تشغيل التطبيق والمزامنة الفورية فور تحميل الصفحة
+    render();
+    initFirebaseAndSubscribe();
+  </script>
+</body>
+</html>
